@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# downloaded / built locally (scripts/fetch_vendor.sh, tools/export_live_models.py)
+vendor/
+weights/
+out/

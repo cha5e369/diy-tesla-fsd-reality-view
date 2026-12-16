@@ -1,0 +1,7 @@
+{
+  "_doc": "A phone in a windscreen mount as the camera: start rt/live.py with --https 1, open https://<server>:8810/cam on the phone (landscape) and press Start. hfov: the phone's main camera in 16:9 video is usually 63-70 degrees.",
+  "cam_height": 1.25,
+  "cameras": [
+    {"name": "phone", "source": "phone", "hfov": 68}
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "_doc": "A Wi-Fi dashcam or IP camera over RTSP. gst=true decodes on the Jetson's hardware (codec h264 or h265); without it OpenCV/FFmpeg decodes on the CPU.",
+  "cam_height": 1.3,
+  "cameras": [
+    {"name": "front", "source": "rtsp://192.168.1.254/live", "gst": true, "codec": "h264", "width": 1280, "height": 720, "hfov": 120,
+     "out_hfov": 100}
+  ]
+}

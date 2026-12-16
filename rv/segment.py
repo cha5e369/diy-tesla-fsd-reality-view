@@ -15,10 +15,12 @@ MASK_FORMAT = "yolo-classes-v1"          # written next to cached masks (rv/dept
 
 
 class Segmenter:
-    def __init__(self, weights="yolo11x-seg.pt", device="cuda", conf=0.25):
+    def __init__(self, weights="yolo11x-seg.pt", device="cuda", conf=0.25, imgsz=1024, half=False):
+        """imgsz: inference size (int, or (h, w) for a TensorRT engine built at that size); the live mode feeds
+        small images (rt/live.py), the offline pipeline 1024."""
         from ultralytics import YOLO
-        self.model = YOLO(weights)
-        self.device, self.conf = device, conf
+        self.model = YOLO(weights, task="segment")
+        self.device, self.conf, self.imgsz, self.half = device, conf, imgsz, half
 
     def masks(self, images, out_hw, batch=16, dilate=5):
         """images: list of RGB uint8. Returns uint8 class-code masks (N, h, w) at out_hw (see CODE_NAMES).
@@ -29,8 +31,8 @@ class Segmenter:
         k = np.ones((dilate, dilate), np.uint8) if dilate else None
         for s in range(0, len(images), batch):
             chunk = [im[..., ::-1] for im in images[s:s + batch]]          # ultralytics expects BGR arrays
-            res = self.model.predict(chunk, imgsz=1024, conf=self.conf, classes=DYNAMIC, device=self.device,
-                                     verbose=False, retina_masks=True)   # masks at the original image size
+            res = self.model.predict(chunk, imgsz=self.imgsz, conf=self.conf, classes=DYNAMIC, device=self.device,
+                                     verbose=False, retina_masks=True, half=self.half)   # masks at the input size
             for j, r in enumerate(res):
                 if r.masks is None or not len(r.masks.data):
                     continue

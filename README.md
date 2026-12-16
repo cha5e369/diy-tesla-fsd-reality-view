@@ -35,6 +35,13 @@ and an optional 1-step diffusion fixer that cleans up the rendered view on a GPU
 - **Live GPU view with the released weights:** see [REPRODUCE.md](REPRODUCE.md) (weights on Hugging Face: https://huggingface.co/faceninjahq/diy-tesla-fsd-reality-view).
 - **Fine-tune it yourself:** the full method is on the [Lab page](https://faceninja.net/lab/diy-tesla-fsd-reality-view/); the commands are in [REPRODUCE.md](REPRODUCE.md).
 
+## Live mode: real time on a Jetson
+
+`rt/live.py` builds the 3D street **while driving**, from a USB / CSI / IP dashcam, a phone or a calibrated rig, on
+a Jetson Orin (TensorRT depth and segmentation, GPU voxel map), and streams it to any browser on the same network.
+Try it without a camera: `python rt/live.py --cam synth`, then open http://localhost:8810/. Details, setup,
+presets, protocol and test results: [LIVE.md](LIVE.md).
+
 ## Limitations
 
 This is a weekend-scale DIY recreation, not a driving system. Honest limits:
@@ -47,8 +54,9 @@ This is a weekend-scale DIY recreation, not a driving system. Honest limits:
   People, cyclists' riders included, stay as raw points. The 1-step diffusion fixer only cleans up rendered frames.
 - **No response to traffic information.** It does not read or react to traffic signals, signs, lane rules or other road
   users' behaviour. It only rebuilds and replays what the cameras recorded.
-- **Offline, recorded drives only.** It needs a calibrated multi-camera recording (Argoverse 2 logs are ~16 s each);
-  it does not run live from a car. A plain dashcam video works only roughly (visual odometry).
+- **The full-quality pipeline is offline.** It needs a calibrated multi-camera recording (Argoverse 2 logs are ~16 s
+  each). The live mode ([LIVE.md](LIVE.md)) runs in real time from car cameras, with a lighter depth network, no
+  trained splat map and no diffusion fixer. A plain dashcam video works only roughly offline (visual odometry).
 - **Overhead objects are removed.** Everything more than 3 m up within 3 m of the drive is dropped to avoid ghosts, so
   traffic lights and signs hanging over the road are missing from the map.
 - **Parked vs moving is guessed.** Points alone cannot tell parked from moving cars; heuristics and a photo check

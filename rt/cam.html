@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Reality View LIVE · phone camera</title>
+<style>
+  html,body { margin:0; height:100%; background:#000; color:#eef1f4; font:15px system-ui,-apple-system,sans-serif; }
+  video { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; background:#000; }
+  .panel { position:fixed; left:12px; right:12px; bottom:max(12px, env(safe-area-inset-bottom)); background:rgba(14,16,20,.82);
+           border-radius:12px; padding:12px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; backdrop-filter:blur(8px); }
+  select, input, button { background:#22262d; color:#eef1f4; border:1px solid #3a404a; border-radius:8px; padding:7px 9px; font:inherit; }
+  button.on { background:#e0443a; border-color:#e0443a; }
+  #st { flex-basis:100%; font-size:13px; color:#9aa4af; white-space:pre-line; }
+  a { color:#7fb2ff; }
+  .warn { color:#ffb020; }
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div class="panel">
+  <input id="name" value="phone" size="8" title="the camera's name in rt/live.py (--cam phone, or NAME=phone)">
+  <select id="res"><option>640x360</option><option selected>960x540</option><option>1280x720</option></select>
+  <select id="fps"><option>10</option><option selected>15</option><option>20</option><option>30</option></select>
+  <select id="q" title="JPEG quality"><option value="0.6">Q 60</option><option value="0.7" selected>Q 70</option><option value="0.8">Q 80</option></select>
+  <button id="go">Start</button>
+  <a href="/" target="_blank">3D view ↗</a>
+  <div id="st">Hold the phone in landscape, camera looking ahead (a windscreen mount), then Start.</div>
+</div>
+<script>
+// Sends this phone's camera to rt/live.py: JPEG frames over a WebSocket (8-byte capture timestamp + JPEG). Always
+// the newest frame: when the network or the server falls behind, frames are skipped, never queued.
+const $ = (id) => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+if (qs.get("name")) $("name").value = qs.get("name");
+let stream = null, ws = null, running = false, wake = null, sent = 0, bytes = 0, t0 = 0, serverFps = null, last = 0;
+const video = $("v");
+
+function status(msg, warn) { $("st").innerHTML = warn ? `<span class="warn">${msg}</span>` : msg; }
+
+async function start() {
+  if (!window.isSecureContext) {
+    status("This page needs HTTPS to use the camera: start the server with --https 1 and open https://…:PORT/cam " +
+           "(accept the certificate warning once).", true);
+    return;
+  }
+  const [w, h] = $("res").value.split("x").map(Number), fps = Number($("fps").value), q = Number($("q").value);
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+      facingMode: { ideal: "environment" }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps } } });
+  } catch (e) { status("Camera not available: " + e.message, true); return; }
+  video.srcObject = stream; await video.play();
+  const s = stream.getVideoTracks()[0].getSettings();
+  const vw = video.videoWidth || s.width || w, vh = video.videoHeight || s.height || h;
+  const scale = Math.min(1, w / Math.max(vw, vh) * (vw >= vh ? 1 : vh / vw));
+  const cw = Math.round(vw * scale), ch = Math.round(vh * scale);
+  const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(cw, ch) : Object.assign(document.createElement("canvas"), { width: cw, height: ch });
+  const ctx = canvas.getContext("2d", { alpha: false });
+  const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws/ingest/" + encodeURIComponent($("name").value);
+  ws = new WebSocket(url); ws.binaryType = "arraybuffer";
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === "error") { status(m.msg, true); stop(); }
+    if (m.type === "stats") serverFps = m.used_fps;
+  };
+  ws.onclose = () => { if (running) { status("Disconnected: retrying…", true); setTimeout(() => { if (running) { stop(); start(); } }, 1000); } };
+  running = true; $("go").textContent = "Stop"; $("go").classList.add("on");
+  try { wake = await navigator.wakeLock.request("screen"); } catch (e) {}
+  sent = 0; bytes = 0; t0 = performance.now();
+  if (vh > vw) status("Portrait video: turn the phone to landscape for a wider view of the road.", true);
+  const tick = async (now) => {
+    if (!running) return;
+    schedule();
+    if (now - last < 1000 / fps - 2) return;                     // frame rate cap
+    if (!ws || ws.readyState !== 1 || ws.bufferedAmount > 200000) return;   // congested: skip this frame
+    last = now;
+    const tCap = Date.now();
+    ctx.drawImage(video, 0, 0, cw, ch);
+    const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: "image/jpeg", quality: q })
+                                      : await new Promise((r) => canvas.toBlob(r, "image/jpeg", q));
+    const jpg = new Uint8Array(await blob.arrayBuffer());
+    const msg = new Uint8Array(8 + jpg.length);
+    new DataView(msg.buffer).setFloat64(0, tCap, true); msg.set(jpg, 8);
+    if (ws.readyState === 1) { ws.send(msg); sent++; bytes += msg.length; }
+    const dt = (performance.now() - t0) / 1000;
+    if (sent % 15 === 0) status(`${cw}x${ch} · sending ${(sent / dt).toFixed(1)} fps · ${(bytes * 8 / dt / 1e6).toFixed(1)} Mbit/s` +
+      (serverFps != null ? ` · 3D at ${serverFps} Hz` : ""));
+  };
+  const schedule = () => video.requestVideoFrameCallback ? video.requestVideoFrameCallback((n) => tick(n))
+                                                          : setTimeout(() => tick(performance.now()), 1000 / fps / 2);
+  schedule();
+}
+function stop() {
+  running = false; $("go").textContent = "Start"; $("go").classList.remove("on");
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  if (wake) { wake.release().catch(() => {}); wake = null; }
+}
+$("go").onclick = () => (running ? stop() : start());
+</script>
+</body>
+</html>

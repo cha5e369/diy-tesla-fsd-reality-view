@@ -1,0 +1,8 @@
+{
+  "_doc": "The synthetic street with three cameras (no hardware): python rt/live.py --config configs/live/synthetic_rig.json",
+  "cameras": [
+    {"name": "front", "source": "synth", "hfov": 90, "mount": {"x": 1.9, "z": 1.4, "pitch": 4}},
+    {"name": "left", "source": "synth", "hfov": 100, "mount": {"x": 1.2, "y": 0.9, "z": 1.3, "yaw": 90, "pitch": 8}},
+    {"name": "right", "source": "synth", "hfov": 100, "mount": {"x": 1.2, "y": -0.9, "z": 1.3, "yaw": -90, "pitch": 8}}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "_doc": "One USB dashcam / webcam behind the windscreen. 'calib' from tools/calibrate_camera.py (drop it to use 'hfov'). No 'mount': the road plane gives the camera's tilt; cam_height (metres, measured from the road to the lens) makes the map metric.",
+  "cam_height": 1.35,
+  "hood": 0.0,
+  "cameras": [
+    {"name": "front", "source": 0, "width": 1280, "height": 720, "fps": 30, "fourcc": "MJPG",
+     "calib": "configs/live/calib_front.json", "hfov": 100}
+  ]
+}

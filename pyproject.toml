@@ -15,6 +15,9 @@ dependencies = [
 
 [project.optional-dependencies]
 depth = ["depth_pro_2 @ git+https://github.com/apple-aiml-research/ml-depth-pro-2"]
+# rt/live.py (LIVE.md); on a Jetson use scripts/jetson_setup.sh (JetPack's own OpenCV, NVIDIA's PyTorch wheels)
+live = ["aiohttp", "scipy", "transformers>=4.45", "onnx", "onnxruntime"]
+live-seg = ["ultralytics"]
 
 [tool.uv]
 package = false

@@ -1,0 +1,11 @@
+{
+  "_doc": "Three cameras around the car (Jetson CSI or USB), like a smaller Argoverse rig. The FIRST camera drives the odometry. mount: x forward, y left, z up in metres from the road below the rear axle; yaw degrees to the left, pitch degrees down. With mounts the road plane is still used for the depth scale (the first camera's z is its height).",
+  "cameras": [
+    {"name": "front", "source": "csi:0", "width": 1280, "height": 720, "fps": 30, "calib": "configs/live/calib_front.json",
+     "mount": {"x": 1.9, "y": 0.0, "z": 1.35, "yaw": 0, "pitch": 3}},
+    {"name": "left", "source": "/dev/video1", "width": 1280, "height": 720, "fps": 30, "fourcc": "MJPG", "gst": true,
+     "calib": "configs/live/calib_left.json", "mount": {"x": 1.2, "y": 0.9, "z": 1.25, "yaw": 90, "pitch": 10}},
+    {"name": "right", "source": "/dev/video2", "width": 1280, "height": 720, "fps": 30, "fourcc": "MJPG", "gst": true,
+     "calib": "configs/live/calib_right.json", "mount": {"x": 1.2, "y": -0.9, "z": 1.25, "yaw": -90, "pitch": 10}}
+  ]
+}
