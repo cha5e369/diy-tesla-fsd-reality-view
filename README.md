@@ -40,9 +40,11 @@ and an optional 1-step diffusion fixer that cleans up the rendered view on a GPU
 This is a weekend-scale DIY recreation, not a driving system. Honest limits:
 
 - **No diffusion model trained across vehicle shapes and types.** Unlike Tesla's system, there is no large diffusion
-  training that covers many vehicle forms. Other vehicles are drawn as 7 fixed CC0 templates picked by size (sedan,
-  hatchback, SUV, pickup, van, box truck, bus), so cars of unusual or varied shapes are not rendered or handled well;
-  people and bikes stay as raw points. The 1-step diffusion fixer only cleans up rendered frames.
+  training that covers many vehicle forms. Other vehicles are drawn as 9 fixed CC0 templates (sedan, hatchback, SUV,
+  pickup, van, box truck, bus, bicycle, motorcycle), so cars of unusual or varied shapes are not rendered or handled
+  well. In bundles built with `--segment 1`, YOLO's class (car / truck / bus / bicycle / motorcycle) picks the kind of
+  vehicle and the size only picks the template within it; older bundles use the size alone and keep bikes as points.
+  People, cyclists' riders included, stay as raw points. The 1-step diffusion fixer only cleans up rendered frames.
 - **No response to traffic information.** It does not read or react to traffic signals, signs, lane rules or other road
   users' behaviour. It only rebuilds and replays what the cameras recorded.
 - **Offline, recorded drives only.** It needs a calibrated multi-camera recording (Argoverse 2 logs are ~16 s each);
@@ -50,7 +52,8 @@ This is a weekend-scale DIY recreation, not a driving system. Honest limits:
 - **Overhead objects are removed.** Everything more than 3 m up within 3 m of the drive is dropped to avoid ghosts, so
   traffic lights and signs hanging over the road are missing from the map.
 - **Parked vs moving is guessed.** Points alone cannot tell parked from moving cars; heuristics and a photo check
-  decide, and they make mistakes (in the Pittsburgh photo check, the size-based type "pickup" was almost always wrong).
+  decide, and they make mistakes (in the Pittsburgh photo check, the size-based type "pickup" was almost always wrong;
+  with YOLO classes a COCO "car" is no longer made a pickup, but this was not re-measured on the real drive).
 - **Image quality is limited.** On held-out photos the trained maps reach about 22.5-23.3 dB PSNR; the diffusion
   fine-tune raises a held-out drive from 11.40 to 14.48 dB PSNR. The browser shows the maps without the diffusion
   look (Difix is a 1.7 GB, 865M-parameter UNet and stays on the GPU server).

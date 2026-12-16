@@ -4,8 +4,11 @@
   python tools/track_objects.py BUNDLE [--out DIR]       (DIR defaults to BUNDLE)
 
 Per frame the object points (objects/fNNNNN.npz, minus our own car's hood / trunk) are split into clusters on a 2D
-grid (0.3 m). Each cluster gets a footprint (PCA), height, body colour and a type from its size: sedan / hatchback /
-suv / pickup / van / boxtruck / bus; people and two-wheelers stay as points.
+grid (0.3 m). Each cluster gets a footprint (PCA), height, body colour and a type: sedan / hatchback / suv / pickup /
+van / boxtruck / bus, or bicycle / motorcycle. With YOLO class codes on the points (objects/*.npz "cls", written by
+run.py --segment 1, see rv/segment.py) the class decides first (car vs truck vs bus vs two-wheeler) and the size only
+picks the model within it; without them (older bundles) the size alone decides and two-wheelers stay as points.
+People stay as points, also a cyclist's rider on top of the bicycle model.
 Parked cars: vehicle points on cells that held vehicles for >= 1.5 s, pooled over the drive and cut into cars; one
 is kept only if, whenever its spot was near us and in sight (no other vehicle on the line of sight), it was there
 (>= 70 %) - the trail of a slow car is empty and visible once the car has moved on. Parked cars are shown the whole
@@ -20,17 +23,58 @@ import json
 import math
 import os
 
+import sys
+
 import numpy as np
 from scipy import ndimage
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from rv.segment import CODE, CODE_NAMES  # noqa: E402
 
 # template sizes (length, width, height) in metres, from the tevy.dev models in assets/traffic
 TYPES = {"sedan": (5.05, 2.10, 1.47), "hatchback": (4.10, 2.03, 1.46), "suv": (4.65, 2.14, 1.70),
          "pickup": (5.30, 2.21, 1.82), "van": (5.95, 2.46, 2.55), "boxtruck": (5.80, 2.58, 3.08),
-         "bus": (12.4, 2.89, 3.10)}
+         "bus": (12.4, 2.89, 3.10), "bicycle": (1.87, 0.63, 1.15), "motorcycle": (2.05, 0.70, 1.09)}
+TWO_WHEELERS = {"bicycle", "motorcycle"}
 
 
-def classify(L, W, H):
+def class_vote(lab):
+    """Share of each YOLO class among a cluster's points (codes >= 2; 0 and the old 'dynamic' code 1 do not vote),
+    or None when too few points carry a class (old bundles, or a cluster YOLO hardly saw)."""
+    if lab is None or not len(lab):
+        return None
+    known = lab[lab >= CODE["person"]]
+    if len(known) < 40 or len(known) < 0.3 * len(lab):
+        return None
+    cnt = np.bincount(known, minlength=len(CODE_NAMES))
+    return {CODE_NAMES[k]: float(cnt[k]) / len(known) for k in range(CODE["person"], len(CODE_NAMES)) if cnt[k]}
+
+
+def classify(L, W, H, vote=None):
     big = max(L, W)
+    if vote:
+        g = vote.get
+        two = g("bicycle", 0.0) + g("motorcycle", 0.0)
+        car, truck, bus = g("car", 0.0), g("truck", 0.0), g("bus", 0.0)
+        veh = car + truck + bus
+        # a cyclist is bicycle + person points (the rider): the bike's share can stay well below one half
+        if two >= 0.2 and two > veh and 1.0 <= big < 3.2 and H > 0.6:
+            return "motorcycle" if g("motorcycle", 0.0) >= g("bicycle", 0.0) else "bicycle"
+        if veh < 0.2:
+            return None if H < 0.6 else "point"         # people (or a train): no template, stay as points
+        if H < 0.6 or big < 1.0:
+            return None
+        if bus >= max(car, truck):
+            return "bus" if big > 7.0 or H > 2.6 else "van"
+        if truck > car:                                 # COCO 'truck': pickups, vans and box trucks
+            if H > 2.35:
+                return "boxtruck" if big > 4.5 else "van"
+            return "van" if H > 1.95 else "pickup"
+        if H > 1.95:                                    # COCO 'car': never a pickup (the old size rule's usual miss)
+            return "van"
+        if H > 1.6:
+            return "suv"
+        return "hatchback" if big < 3.9 and H > 1.3 else "sedan"
     if H < 0.6 or big < 1.0:
         return None if H < 0.6 else "point"            # noise / person-sized: keep as points
     if big < 2.6 and min(L, W) < 1.1:
@@ -46,7 +90,24 @@ def classify(L, W, H):
     return "hatchback" if big < 3.9 and H > 1.3 else "sedan"
 
 
-def clusters(xyz, ground, cell=0.3):
+SMALL_CODES = [CODE["person"], CODE["bicycle"], CODE["motorcycle"]]
+
+
+def clusters(xyz, ground, cell=0.3, lab=None):
+    """Clusters of object points on a 2D grid -> list of index arrays. With class codes, vehicles and people /
+    two-wheelers are clustered apart: a cyclist or a pedestrian right next to a car is not swallowed by the car."""
+    if lab is None:
+        return _clusters(xyz, ground, cell)
+    small = np.isin(lab, SMALL_CODES)
+    out = []
+    for m in (~small, small):
+        idx = np.nonzero(m)[0]
+        if len(idx):
+            out += [idx[s] for s in _clusters(xyz[idx], ground, cell)]
+    return out
+
+
+def _clusters(xyz, ground, cell=0.3):
     keep = (xyz[:, 2] > ground - 0.6) & (xyz[:, 2] < ground + 4.2)
     idx = np.nonzero(keep)[0]
     if len(idx) == 0:
@@ -128,25 +189,31 @@ def main():
         return float(gr[np.argmin(((pos - xy) ** 2).sum(1))])
 
     # ---- pass 1: per frame vehicle clusters + an occupancy grid of vehicle cells
-    data = {}
+    data, labs = {}, {}
     for i, fr in enumerate(frames):
         if not fr.get("objects"):
             continue
         d = np.load(os.path.join(a.bundle, fr["objects"]))
         xyz, rgb = d["xyz"], d["rgb"]
+        lab = d["cls"] if "cls" in d.files else None             # YOLO class code per point (rv/segment.py)
         Te = np.array(fr["T_we"])
         pe = (xyz - Te[:3, 3]) @ Te[:3, :3]                 # our own hood / trunk segmented as 'car': drop
         own = ((pe[:, 0] > -car_ro - 0.6) & (pe[:, 0] < car_L - car_ro + 0.6) & (np.abs(pe[:, 1]) < car_W / 2 + 0.5)
                & (pe[:, 2] < 2.0))
         xyz, rgb = xyz[~own], rgb[~own]
+        lab = lab[~own] if lab is not None else None
         cl = []
-        for sel in clusters(xyz, gr[i]):
+        for sel in clusters(xyz, gr[i], lab=lab):
             ds = describe(xyz, rgb, sel, ground_at(xyz[sel[0], :2]))
-            ty = classify(ds["L"], ds["W"], ds["H"])
+            ty = classify(ds["L"], ds["W"], ds["H"], class_vote(lab[sel] if lab is not None else None))
             if ty not in (None, "point"):
                 ds["type"], ds["sel"] = ty, sel
                 cl.append(ds)
         data[i] = (xyz, rgb, cl)
+        labs[i] = lab
+    n_classified = sum(v is not None for v in labs.values())
+    print(f"class codes on {n_classified} of {len(labs)} object frames"
+          + ("" if n_classified else " (old bundle: types from size only; rebuild with run.py --segment 1)"))
     allxy = np.concatenate([v[0][np.concatenate([c["sel"] for c in v[2]]), :2] for v in data.values() if v[2]])
     lo = allxy.min(0) - 20
     gshape = tuple((np.ceil((allxy.max(0) + 20 - lo) / cell)).astype(int))
@@ -156,6 +223,8 @@ def main():
     for i, (xyz, rgb, cl) in data.items():
         ks = set()
         for c in cl:
+            if c["type"] in TWO_WHEELERS:                    # parked models are cars only; a parked bike stays points
+                continue
             ks |= set(map(tuple, np.floor((xyz[c["sel"], :2] - lo) / cell).astype(int)))
         cells_at[i] = ks
         for k_ in ks:
@@ -185,9 +254,12 @@ def main():
     def cells_of(xyz, sel):
         return set(map(tuple, np.floor((xyz[sel, :2] - lo) / cell).astype(int)))
 
-    S_xyz, S_rgb = [], []
+    S_xyz, S_rgb, S_lab = [], [], []
+    all_lab = all(v is not None for v in labs.values())
     for i, (xyz, rgb, cl) in data.items():
         for c in cl:
+            if c["type"] in TWO_WHEELERS:
+                continue
             sel = c["sel"]
             ij = np.floor((xyz[sel, :2] - lo) / cell).astype(int)
             sel = sel[np.array([tuple(v) in long_cells for v in ij], bool)] if len(sel) else sel
@@ -195,19 +267,22 @@ def main():
                 sel = sel[np.random.default_rng(i).choice(len(sel), 1500, replace=False)]
             S_xyz.append(xyz[sel])
             S_rgb.append(rgb[sel])
+            if all_lab:
+                S_lab.append(labs[i][sel])
     parked, parked_cells, n_trail = [], set(), 0
     if S_xyz:
         Sx, Sr = np.concatenate(S_xyz), np.concatenate(S_rgb)
+        Sl = np.concatenate(S_lab) if all_lab and S_lab else None
         for sel in clusters(Sx, float(np.median(gr))):
             g = ground_at(Sx[sel[0], :2])
             ds = describe(Sx, Sr, sel, g)
             for part in split_long(ds, Sx, Sr, sel, g):
-                ty = classify(part["L"], part["W"], part["H"])
-                if ty in (None, "point"):
-                    continue
                 u = np.array([math.cos(part["yaw"]), math.sin(part["yaw"])])
                 q = Sx[sel, :2] - part["c"]
                 inside = sel[(np.abs(q @ u) < part["L"] / 2 + 0.3) & (np.abs(q @ np.array([-u[1], u[0]])) < part["W"] / 2 + 0.3)]
+                ty = classify(part["L"], part["W"], part["H"], class_vote(Sl[inside] if Sl is not None else None))
+                if ty in (None, "point") or ty in TWO_WHEELERS:
+                    continue
                 cells = cells_of(Sx, inside)
                 if occupied_share(part["c"], cells) < 0.7:
                     n_trail += 1                            # a slow car's trail: the tracker handles that car
@@ -236,9 +311,11 @@ def main():
     tracks, live, rest_n = [], [], 0
     for i in sorted(data):
         xyz, rgb, cl = data[i]
+        lab = labs[i]
         rest = np.ones(len(xyz), bool)
         for c in cl:
-            rest[c["sel"]] = False                            # vehicle points: replaced by models
+            if c["type"] not in TWO_WHEELERS:                 # vehicle points: replaced by models
+                rest[c["sel"]] = False                        # (two-wheelers: only once they are a track, see below)
         # movers: the vehicle points left after taking away the parked cars' spots, clustered again (a car driving
         # right next to a parked row is otherwise one cluster with the row)
         vsel = np.concatenate([c["sel"] for c in cl]) if cl else np.zeros(0, np.int64)
@@ -248,9 +325,10 @@ def main():
         descs = []
         if len(vsel) >= 80:
             sub, subc = xyz[vsel], rgb[vsel]
-            for sel in clusters(sub, gr[i]):
+            subl = lab[vsel] if lab is not None else None
+            for sel in clusters(sub, gr[i], lab=subl):
                 ds = describe(sub, subc, sel, ground_at(sub[sel[0], :2]))
-                ty = classify(ds["L"], ds["W"], ds["H"])
+                ty = classify(ds["L"], ds["W"], ds["H"], class_vote(subl[sel] if subl is not None else None))
                 if ty not in (None, "point"):
                     ds["type"], ds["sel"] = ty, vsel[sel]
                     descs.append(ds)
@@ -279,7 +357,8 @@ def main():
                 tracks.append({"obs": [(i, ds)], "vel": np.zeros(2)})
                 live.append(len(tracks) - 1)
         live = [kk for kk in live if ts[i] - ts[tracks[kk]["obs"][-1][0]] <= a.max_gap]
-        np.savez(os.path.join(out, "objects_rest", f"f{i:05d}.npz"), xyz=xyz[rest], rgb=rgb[rest])
+        extra = {"cls": lab[rest]} if lab is not None else {}
+        np.savez(os.path.join(out, "objects_rest", f"f{i:05d}.npz"), xyz=xyz[rest], rgb=rgb[rest], **extra)
         rest_n += int(rest.sum())
     # road-level points that ride along with our car (rear-camera edge artefacts): not objects
     import shutil
@@ -318,8 +397,11 @@ def main():
     def add_track(ty, H, L, col, static, seen=10 ** 6):
         Lt, Wt, Ht = TYPES[ty]
         scale = float(np.clip(H / Ht, 0.85, 1.2))
+        stretch = float(np.clip(L / (Lt * scale), 1.0, 1.25))
+        if ty in TWO_WHEELERS:                              # the rider makes the cluster taller and longer: real size
+            scale, stretch = 1.0, 1.0
         res_tracks.append({"id": len(res_tracks), "type": ty, "scale": round(scale, 3),
-                           "stretch": round(float(np.clip(L / (Lt * scale), 1.0, 1.25)), 3),
+                           "stretch": round(stretch, 3),
                            "color": [int(v) for v in col], "static": static, "seen": seen})
         return len(res_tracks) - 1
 
@@ -356,7 +438,9 @@ def main():
         tid = add_track(ty, H, L, col, False, len(obs))
         n_moving += 1
         tt = ts[idx]
-        Cs = np.array([C[max(0, j - 5):j + 6].mean(0) for j in range(len(C))])
+        # centred moving average; the window shrinks symmetrically at the ends (a one-sided window there put the
+        # model up to a metre behind / ahead of the vehicle in a track's first and last frames)
+        Cs = np.array([C[j - h:j + h + 1].mean(0) for j in range(len(C)) for h in [min(5, j, len(C) - 1 - j)]])
         i0 = int(np.searchsorted(ts, tt[0]))
         i1 = min(len(frames) - 1, int(np.searchsorted(ts, tt[-1], side="right")) - 1)
         yaw_prev = None
@@ -395,9 +479,31 @@ def main():
         per_frame[i] = kept
     json.dump({"types": {k_: list(v) for k_, v in TYPES.items()}, "tracks": res_tracks, "frames": per_frame},
               open(os.path.join(out, "tracks.json"), "w"))
+    # two-wheelers that became tracks: their points go from objects_rest where the model now stands (the rider,
+    # 'person' points, stays); the ones that did not (a bike standing still) were never taken out
+    from clean_rest import box_mask
+    info_ = {t["id"]: t for t in res_tracks}
+    n_tw = 0
+    for i, ents in enumerate(per_frame):
+        tw = [e for e in ents if info_[e[0]]["type"] in TWO_WHEELERS]
+        if not tw or not frames[i].get("objects"):
+            continue
+        rp = os.path.join(out, "objects_rest", os.path.basename(frames[i]["objects"]))
+        if not os.path.exists(rp):
+            continue
+        d = dict(np.load(rp))
+        if "cls" not in d:
+            continue
+        m = box_mask(d["xyz"], d["cls"], tw, info_, TYPES)
+        if m.any():
+            np.savez(rp, **{k_: v[~m] for k_, v in d.items()})
+            n_tw += int(m.sum())
+            rest_n -= int(m.sum())
     cnt = {}
     for t in res_tracks:
         cnt[t["type"]] = cnt.get(t["type"], 0) + 1
+    if n_tw:
+        print(f"two-wheelers: {n_tw} bike points replaced by models (riders kept as points)")
     print(f"{os.path.basename(os.path.normpath(a.bundle))}: {n_full} parked ({n_trail} slow-car trails rejected), "
           f"{n_moving} moving vehicles {cnt}; {n_frag} fragments joined into {len(tracks)}; {dropped} overlapping "
           f"placements dropped; {rest_n / max(len(frames), 1):.0f} rest points/frame ({n_ghost} ghost points "

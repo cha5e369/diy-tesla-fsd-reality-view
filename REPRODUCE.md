@@ -184,4 +184,9 @@ python tools/mesh_extract/to_npz.py car car_extract.out /workspace/car_mesh.npz
   also has readers for other calibrated rigs (`run.py rig`, `run.py nuscenes`) and a plain dashcam video
   (`run.py video`, visual odometry, rougher).
 - The Difix look needs the GPU server; the website shows the trained maps without it.
+- YOLO masks now hold class codes (`rv/segment.py`), and the bundle's `objects/*.npz` carry a `cls` array per point.
+  Depth caches with older 0/1 masks get their masks rebuilt on the next `run.py --segment 1` run; bundles without
+  `cls` still work with the size-only types. The released `weights/traffic_mesh.npz` has no bicycle or motorcycle:
+  the live server warns and skips those tracks until you re-extract it (section 8) from a scene that has them.
+- Tracker test without a GPU or the dataset: `python tests/track_synth.py` (needs numpy and scipy).
 - Licences: see `LICENSES.md` and `NOTICE`.

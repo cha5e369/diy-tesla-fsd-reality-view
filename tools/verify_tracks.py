@@ -283,6 +283,8 @@ def main():
         m = SegformerForSemanticSegmentation.from_pretrained("nvidia/segformer-b3-finetuned-ade-512-512").to(dev).half().eval()
         lab = {v.split(";")[0].strip(): int(k) for k, v in m.config.id2label.items()}
         veh = torch.tensor([lab[n] for n in ("car", "bus", "truck", "van") if n in lab], device=dev)
+        # a bicycle / motorcycle track: the bike and its rider (ADE20k 'minibike' is a motorbike)
+        two = torch.tensor([lab[n] for n in ("bicycle", "minibike", "person") if n in lab], device=dev)
         mean = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1).half()
         std = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1).half()
         cache = {}
@@ -297,17 +299,19 @@ def main():
                 x = torch.from_numpy(np.ascontiguousarray(cv2.resize(im, (int(w0 * s_) // 32 * 32, int(h0 * s_) // 32 * 32))))
                 x = x.to(dev).permute(2, 0, 1)[None].half() / 255
                 with torch.no_grad():
-                    p = m(pixel_values=(x - mean) / std).logits.float().softmax(1)[:, veh].sum(1)
-                vm = F.interpolate(p[None], size=(h0 // 4, w0 // 4), mode="bilinear")[0, 0].cpu().numpy() > 0.5
+                    sm = m(pixel_values=(x - mean) / std).logits.float().softmax(1)
+                    p = torch.cat([sm[:, veh].sum(1), sm[:, two].sum(1)])
+                vm, vt = F.interpolate(p[None], size=(h0 // 4, w0 // 4), mode="bilinear")[0].cpu().numpy() > 0.5
                 K4 = cf.K.copy()
                 K4[:2] /= 4
-                cache[(i, cam)] = (vm, K4, inv_T(cf.T_world_ego @ cf.T_ego_cam))
+                cache[(i, cam)] = (vm, vt, K4, inv_T(cf.T_world_ego @ cf.T_ego_cam))
             return cache[(i, cam)]
 
-        def coverage(views, x, y, z, yaw, L, W, H):
+        def coverage(views, x, y, z, yaw, L, W, H, two_wheeler=False):
             vals = []
             C = box_corners(x, y, z, yaw, L, W, H)
-            for vm, K4, Tcw in views:
+            for vmv, vmt, K4, Tcw in views:
+                vm = vmt if two_wheeler else vmv
                 pc = C @ Tcw[:3, :3].T + Tcw[:3, 3]
                 if (pc[:, 2] < 0.5).any():
                     continue
@@ -359,7 +363,8 @@ def main():
                     if i % a.every or i >= n_frames:
                         continue
                     for cam in sc.cams:
-                        vals += coverage([view(i, cam)], e[1], e[2], e[3], e[4], L, W, H)
+                        vals += coverage([view(i, cam)], e[1], e[2], e[3], e[4], L, W, H,
+                                         two_wheeler=info[tid]["type"] in ("bicycle", "motorcycle"))
                 score[tid] = vals
 
     # ---- 3. path (parked) and map

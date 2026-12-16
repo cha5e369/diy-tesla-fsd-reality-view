@@ -202,13 +202,14 @@ def reality_loop(a, frames, track, times, out_prefix, title, ground_known=None, 
         if dev.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.time()
-        cams, P, C, insets, live, OP, OC = [], [], [], [], [], [], []
+        cams, P, C, insets, live, OP, OC, OK = [], [], [], [], [], [], [], []
         for T_wc, K, depth, rgb, mask in frames(i):
             d = torch.from_numpy(np.ascontiguousarray(depth, dtype=np.float32)).to(dev)
             Kt = T32(K, dev)
             T_wc_t = T32(T_wc, dev)
             rgb_t = torch.from_numpy(np.ascontiguousarray(rgb)).to(dev)
-            m_t = torch.from_numpy(np.ascontiguousarray(mask)).to(dev).bool() if mask is not None else None
+            m_c = torch.from_numpy(np.ascontiguousarray(mask)).to(dev) if mask is not None else None   # class codes
+            m_t = m_c > 0 if m_c is not None else None
             cams.append((T32(inv_T(T_wc), dev), Kt, d))
             pc, pix = unproject(d, Kt, stride=a.stride, min_depth=a.min_depth)
             keep = pc[:, 2] < a.max_depth
@@ -218,6 +219,7 @@ def reality_loop(a, frames, track, times, out_prefix, title, ground_known=None, 
                 if bdir:
                     OP.append(transform(T_wc_t, pc[mo]))
                     OC.append(rgb_t.view(-1, 3)[pix[mo]])
+                    OK.append(m_c.view(-1)[pix[mo]])         # YOLO class code per object point (rv/segment.py)
             P.append(transform(T_wc_t, pc[keep]))
             C.append(rgb_t.view(-1, 3)[pix[keep]])
             insets.append(rgb)
@@ -258,14 +260,14 @@ def reality_loop(a, frames, track, times, out_prefix, title, ground_known=None, 
             g_b = float((T_we @ np.array([0, 0, g_ego, 1]))[2])
             ob = None
             if OP:
-                ox, oc = torch.cat(OP), torch.cat(OC)
+                ox, oc, ok = torch.cat(OP), torch.cat(OC), torch.cat(OK)
                 oe = transform(T_ew, ox)
                 k2 = ~in_car(oe)
                 if k2.any():
-                    ox, oc, _, _ = objm._reduce(ox[k2], oc[k2], torch.zeros(int(k2.sum()), device=dev),
-                                                torch.ones(int(k2.sum()), device=dev))
+                    ox, oc, ok = objm.reduce_labelled(ox[k2], oc[k2], ok[k2])
                     ob = f"objects/f{i:05d}.npz"
-                    np.savez(os.path.join(bdir, ob), xyz=ox.cpu().numpy().astype(np.float32), rgb=oc.cpu().numpy())
+                    np.savez(os.path.join(bdir, ob), xyz=ox.cpu().numpy().astype(np.float32), rgb=oc.cpu().numpy(),
+                             cls=ok.cpu().numpy())
             fr = f"front/f{i:05d}.jpg"
             fimg = ref(i) if ref is not None else insets[0]
             fimg = _cv2.resize(np.ascontiguousarray(fimg), (640, int(640 * fimg.shape[0] / fimg.shape[1])))
@@ -422,7 +424,8 @@ def run_multicam(a, sc, label, order):
             eng = get_engine(state, a)
             cache.build(cam, eng, (read(cam, f) for f in sc.frames[cam][:need]),
                         f_px=sc.frames[cam][0].K[0, 0] * infer_size(cam)[0] / sizes[cam][0], log=log)
-        if a.segment and (cache.load_mask(cam) is None or len(cache.load_mask(cam)) < need):
+        if a.segment and (cache.load_mask(cam) is None or len(cache.load_mask(cam)) < need
+                          or not cache.mask_has_classes(cam)):    # older 0/1 masks: rebuilt with class codes
             seg = get_segmenter(state, a)
             cache.build_masks(cam, seg, [read(cam, f) for f in sc.frames[cam][:need]], log=log)
         stats["depth"][cam] = cache.load(cam)[2]
@@ -521,7 +524,7 @@ def cmd_video(a, cells=None):
     vmasks = {}
     if a.segment:
         for name, crop, _ in cells:
-            if cache.load_mask(name) is None:
+            if cache.load_mask(name) is None or not cache.mask_has_classes(name):
                 rd0 = VideoReader(a.video, a.start, a.duration, resize_w=a.depth_w, crop=crop, every=a.every)
                 cache.build_masks(name, get_segmenter(state, a), [img for _, img in rd0], log=log)
             vmasks[name] = cache.load_mask(name)

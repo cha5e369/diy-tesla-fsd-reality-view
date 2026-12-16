@@ -84,6 +84,19 @@ class PointMemory:
         T = torch.full((U,), -1e9, device=self.dev).scatter_reduce(0, inv, t, reduce="amax", include_self=True)
         return X / W[:, None], (C / W[:, None]).round().clamp(0, 255).to(torch.uint8), T, W
 
+    def reduce_labelled(self, xyz, rgb, lab, n_lab=16):
+        """Like _reduce with weight 1 per point, plus a uint8 label per point (e.g. a YOLO class code): each voxel
+        keeps its most frequent label. Returns xyz, rgb(uint8), lab(uint8), in the same voxel order as _reduce."""
+        uniq, inv = torch.unique(self._keys(xyz), return_inverse=True)
+        U = uniq.shape[0]
+        ones = torch.ones(xyz.shape[0], device=self.dev)
+        W = torch.zeros(U, device=self.dev).index_add_(0, inv, ones)
+        X = torch.zeros(U, 3, device=self.dev).index_add_(0, inv, xyz)
+        C = torch.zeros(U, 3, device=self.dev).index_add_(0, inv, rgb.float())
+        votes = torch.zeros(U * n_lab, device=self.dev).index_add_(0, inv * n_lab + lab.long().clamp(0, n_lab - 1), ones)
+        L = votes.view(U, n_lab).argmax(1).to(torch.uint8)
+        return X / W[:, None], (C / W[:, None]).round().clamp(0, 255).to(torch.uint8), L
+
     def fuse_insert(self, xyz, rgb, t, wmax=8.0):
         """Average the new frame per voxel (one vote per voxel per frame), then blend it into the memory with a
         running weight capped at wmax: surfaces settle instead of jittering, and still follow real changes."""

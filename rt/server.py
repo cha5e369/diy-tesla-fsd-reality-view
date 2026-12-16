@@ -207,6 +207,10 @@ class Renderer:
         tv = sc.traffic_at(t, moving_only=True) if self.traffic is not None else []
         if self.traffic is not None and sc.tracks is not None and getattr(sc, "parked", None) is None:
             info, frames = sc.tracks                     # parked cars never move: their buffers are built once
+            missing = sorted({t["type"] for t in info.values()} - set(self.traffic.t))
+            if missing:                                  # e.g. bicycle / motorcycle in an older traffic_mesh.npz
+                print(f"traffic mesh has no {missing}: those tracks are not drawn; re-extract it from a scene that "
+                      f"has them (REPRODUCE.md, 'Rebuilding the car meshes')", flush=True)
             sc.parked = self.traffic.build([(info[e[0]]["type"], *e[1:5], info[e[0]]["scale"], info[e[0]]["stretch"],
                                              info[e[0]]["color"]) for e in frames[0] if info[e[0]]["static"]])
         if self.traffic is not None and (tv or (getattr(sc, "parked", None) is not None and len(sc.parked[0]))):

@@ -11,8 +11,9 @@ bundle (objects/): there the artefact is in nearly every frame, while in objects
 tracker took it into a vehicle cluster). Real things at road level drift through our frame as we drive and stay.
 
 With BUNDLE/tracks.json, leftover points inside a vehicle's box (+0.3 m) at that frame go as well: they are pieces of
-the car the tracker did not take (it is drawn as a model). Run it again after tools/verify_tracks.py or
-tools/align_parked.py.
+the car the tracker did not take (it is drawn as a model). In a bicycle's or motorcycle's box only points that YOLO did
+not call 'person' go (the rider stays as points), and only where the points carry class codes ("cls"). Run it again
+after tools/verify_tracks.py or tools/align_parked.py.
 
   python tools/clean_rest.py BUNDLE            (BUNDLE/objects_rest/*.npz rewritten; originals in objects_rest_raw/)
 Also run by tools/track_objects.py after it writes objects_rest/."""
@@ -25,6 +26,32 @@ from collections import Counter
 import numpy as np
 
 CELL = 0.5
+TWO_WHEELERS = {"bicycle", "motorcycle"}
+PERSON = 2                                  # rv/segment.py CODE["person"]
+
+
+def box_mask(xyz, cls, ents, info, types):
+    """Points of one frame inside the boxes (+0.3 m) of these tracks.json entries [id, x, y, z, yaw] -> bool mask.
+    types: type -> (L, W, H). In a two-wheeler's box the rider stays: only points whose class code is not 'person'
+    go, and none at all without class codes (cls None)."""
+    m = np.zeros(len(xyz), bool)
+    if not len(xyz):
+        return m
+    for e in ents:
+        t = info[e[0]]
+        two = t["type"] in TWO_WHEELERS
+        if two and cls is None:
+            continue
+        L, W, H = (v * t["scale"] for v in types[t["type"]])
+        L *= t.get("stretch", 1.0)
+        c, s_ = np.cos(e[4]), np.sin(e[4])
+        dx, dy = xyz[:, 0] - e[1], xyz[:, 1] - e[2]
+        u, v = c * dx + s_ * dy, -s_ * dx + c * dy
+        inb = (np.abs(u) < L / 2 + 0.3) & (np.abs(v) < W / 2 + 0.3) & (xyz[:, 2] > e[3] - 0.2) & (xyz[:, 2] < e[3] + H + 0.8)
+        if two:
+            inb &= cls != PERSON
+        m |= inb
+    return m
 
 
 def ghost_masks(frames, ref, pts, max_h=0.5, persist=0.6, window=1.5, min_move=2.0):
@@ -93,21 +120,14 @@ def clean(bundle, frames, backup=True, ref_dir=None, **kw):
         for i, d in enumerate(data):
             if d is None or i >= len(tr["frames"]) or not len(d["xyz"]):
                 continue
-            p = d["xyz"]
-            for e in tr["frames"][i]:
-                t = info[e[0]]
-                L, W, H = (v * t["scale"] for v in tr["types"][t["type"]])
-                L *= t.get("stretch", 1.0)
-                c, s_ = np.cos(e[4]), np.sin(e[4])
-                dx, dy = p[:, 0] - e[1], p[:, 1] - e[2]
-                u, v = c * dx + s_ * dy, -s_ * dx + c * dy
-                masks[i] |= (np.abs(u) < L / 2 + 0.3) & (np.abs(v) < W / 2 + 0.3) & (p[:, 2] > e[3] - 0.2) & \
-                            (p[:, 2] < e[3] + H + 0.8)
+            cls = d["cls"] if "cls" in d.files else None
+            masks[i] |= box_mask(d["xyz"], cls, tr["frames"][i], info, tr["types"])
     gone = kept = 0
     for n, d, m in zip(names, data, masks):
         if n is None:
             continue
-        np.savez(os.path.join(rd, n), xyz=d["xyz"][~m], rgb=d["rgb"][~m])
+        extra = {"cls": d["cls"][~m]} if "cls" in d.files else {}           # YOLO class codes, if the bundle has them
+        np.savez(os.path.join(rd, n), xyz=d["xyz"][~m], rgb=d["rgb"][~m], **extra)
         gone += int(m.sum())
         kept += int((~m).sum())
     return gone, kept

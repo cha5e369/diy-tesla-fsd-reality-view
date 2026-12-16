@@ -90,13 +90,27 @@ class DepthCache:
         p = self.mask_path(cam)
         return np.load(p, mmap_mode="r") if os.path.exists(p) else None
 
+    def mask_has_classes(self, cam):
+        """True if the cached masks hold YOLO class codes (rv/segment.py), not the older 0/1 masks."""
+        from rv.segment import MASK_FORMAT
+        p = os.path.join(self.folder, f"{cam}.mask.json")
+        if not os.path.exists(p):
+            return False
+        with open(p) as f:
+            return json.load(f).get("format") == MASK_FORMAT
+
     def build_masks(self, cam, segmenter, frames, log=print):
-        """Dynamic-object masks at the cache resolution for every cached frame."""
+        """Dynamic-object masks (class codes, see rv/segment.py) at the cache resolution for every cached frame."""
+        from rv.segment import CODE_NAMES, MASK_FORMAT
         D, _, meta = self.load(cam)
         t0 = time.time()
         m = segmenter.masks(list(frames), D.shape[1:])
         np.save(self.mask_path(cam), m)
-        log(f"  masks {cam}: {len(m)} frames in {time.time() - t0:.1f}s, {m.mean() * 100:.1f}% dynamic pixels")
+        with open(os.path.join(self.folder, f"{cam}.mask.json"), "w") as f:
+            json.dump({"format": MASK_FORMAT, "codes": CODE_NAMES}, f)
+        share = {CODE_NAMES[c]: round(float((m == c).mean()) * 100, 2) for c in range(2, len(CODE_NAMES)) if (m == c).any()}
+        log(f"  masks {cam}: {len(m)} frames in {time.time() - t0:.1f}s, {(m > 0).mean() * 100:.1f}% dynamic pixels "
+            f"{share}")
         return m
 
     def load(self, cam):
