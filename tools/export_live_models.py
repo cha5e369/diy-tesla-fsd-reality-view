@@ -6,10 +6,13 @@ tied to the GPU and the TensorRT version it was built with).
   python tools/export_live_models.py depth --size 518x294 --max-batch 4 --out weights/live
   # segmentation: YOLO11-seg -> TensorRT FP16 at the size the live server feeds it
   python tools/export_live_models.py yolo --model yolo11n-seg.pt --size 518x294 --out weights/live
+  # semantic classes: SegFormer (Cityscapes) -> ONNX -> TensorRT FP16 at the preset's input size, batch 1..N
+  python tools/export_live_models.py sem --size 512x256 --max-batch 2 --out weights/live
 
 The depth step writes weights/live/da2s_metric_<W>x<H>.onnx and, where TensorRT's Python package is present
-(JetPack has it), da2s_metric_<W>x<H>_fp16.plan; rt/live.py picks these up by name (--depth auto).
---random exports an untrained network of the same shape (no download; for testing the toolchain only).
+(JetPack has it), da2s_metric_<W>x<H>_fp16.plan; the sem step segformer_<W>x<H>.onnx / _fp16.plan; rt/live.py
+picks these up by name (--depth auto, --sem auto). --random exports an untrained network of the same shape (no
+download; for testing the toolchain only).
 """
 import argparse
 import os
@@ -98,6 +101,42 @@ def cmd_depth(a):
                  a.opt_batch, a.fp16)
 
 
+def cmd_sem(a):
+    from rv.live.semantics import SegNet, load_segformer
+    w, h = (int(-(-int(v) // 32) * 32) for v in a.size.split("x"))         # SegFormer: multiples of 32
+    os.makedirs(a.out, exist_ok=True)
+    base = os.path.join(a.out, f"segformer_{w}x{h}")
+    net = SegNet(load_segformer(a.model, a.random)).eval()
+    x = torch.rand(1, 3, h, w)
+    kw = dict(input_names=["image"], output_names=["logits"], opset_version=17, do_constant_folding=True,
+              dynamic_axes={"image": {0: "batch"}, "logits": {0: "batch"}})
+    t = time.time()
+    try:
+        torch.onnx.export(net, (x,), base + ".onnx", dynamo=False, **kw)
+    except TypeError:
+        torch.onnx.export(net, (x,), base + ".onnx", **kw)
+    print(f"ONNX: {base}.onnx ({os.path.getsize(base + '.onnx') / 1e6:.1f} MB, {time.time() - t:.0f} s)")
+    try:
+        import onnxruntime as ort
+        sess = ort.InferenceSession(base + ".onnx", providers=["CPUExecutionProvider"])
+        xb = torch.rand(2, 3, h, w)
+        with torch.no_grad():
+            ref = net(xb).numpy()
+        out = sess.run(None, {"image": xb.numpy()})[0]
+        agree = float((out.argmax(1) == ref.argmax(1)).mean())
+        print(f"ONNX Runtime vs PyTorch (batch 2): logits max abs difference {float(abs(out - ref).max()):.2e}, "
+              f"classes agree on {agree * 100:.2f} % of pixels")
+    except ImportError:
+        print("(onnxruntime not installed: skipped the check)")
+    try:
+        import tensorrt  # noqa: F401
+    except ImportError:
+        print("TensorRT's Python package is missing here: copy the .onnx to the Jetson and run this there")
+        return
+    build_engine(base + ".onnx", base + ("_fp16.plan" if a.fp16 else "_fp32.plan"), w, h, a.max_batch, a.opt_batch,
+                 a.fp16)
+
+
 def cmd_yolo(a):
     from ultralytics import YOLO
     w, h = (int(v) for v in a.size.split("x"))
@@ -127,6 +166,15 @@ def main():
     p.add_argument("--random", action="store_true", help="untrained network (no download): toolchain test")
     p.add_argument("--out", default="weights/live")
     p.set_defaults(fn=cmd_depth)
+    p = sub.add_parser("sem")
+    p.add_argument("--model", default="nvidia/segformer-b0-finetuned-cityscapes-512-1024")
+    p.add_argument("--size", default="512x256", help="WxH the live server feeds it (rt/live.py presets: sem_size)")
+    p.add_argument("--max-batch", type=int, default=2, help="cameras segmented per frame (--sem-cams)")
+    p.add_argument("--opt-batch", type=int, default=1)
+    p.add_argument("--fp16", type=int, default=1)
+    p.add_argument("--random", action="store_true", help="untrained network (no download): toolchain test")
+    p.add_argument("--out", default="weights/live")
+    p.set_defaults(fn=cmd_sem)
     p = sub.add_parser("yolo")
     p.add_argument("--model", default="yolo11n-seg.pt")
     p.add_argument("--size", default="518x294", help="the depth size: the server segments the same images")

@@ -17,6 +17,7 @@ class CamFrame:
     K: np.ndarray            # 3x3 at the file's resolution
     T_ego_cam: np.ndarray    # 4x4
     T_world_ego: np.ndarray  # 4x4 ego pose at this camera's exposure
+    extra: dict = None       # optional ground truth next to the image (rig folders): {"depth": path, "sem": path}
 
 
 @dataclass
@@ -214,7 +215,9 @@ def load_av2(log_dir, cams=AV2_CAMS, max_frames=None, every=1):
 
 
 def load_rig(rig_dir, cams=None, max_frames=None, every=1, tol=0.02):
-    """Generic rig folder written by tools/*_to_rig.py: rig.json + pinhole images."""
+    """Generic rig folder written by tools/*_to_rig.py: rig.json + pinhole images. rig.json: {"name", "cams": {cam:
+    {"K", "T_ego_cam", "size"}}, "frames": {cam: [[t, image, T_world_ego(, {"depth": .npy | 16-bit .png mm,
+    "sem": .png classes})], ...]}}; the optional fourth entry is ground truth the live replay can use."""
     with open(os.path.join(rig_dir, "rig.json")) as f:
         rig = json.load(f)
     cams = cams or list(rig["cams"])
@@ -222,7 +225,9 @@ def load_rig(rig_dir, cams=None, max_frames=None, every=1, tol=0.02):
     for c in cams:
         K = np.array(rig["cams"][c]["K"])
         T_ec = np.array(rig["cams"][c]["T_ego_cam"])
-        frames[c] = [CamFrame(t, os.path.join(rig_dir, p), K, T_ec, np.array(T)) for t, p, T in rig["frames"][c][::every]]
+        frames[c] = [CamFrame(f[0], os.path.join(rig_dir, f[1]), K, T_ec, np.array(f[2]),
+                              {k: os.path.join(rig_dir, v) for k, v in f[3].items()} if len(f) > 3 and f[3] else None)
+                     for f in rig["frames"][c][::every]]
     t0 = min(f[0].t for f in frames.values())
     origin = frames[cams[0]][0].T_world_ego[:3, 3].copy()
     for f in frames.values():

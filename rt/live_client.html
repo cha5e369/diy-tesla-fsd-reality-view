@@ -25,6 +25,16 @@
           border-radius:10px; display:none; border:1px solid #444; }
   #conn { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none;
           font-size:15px; color:var(--muted); }
+  .sep { width:1px; align-self:stretch; background:#3a404a; margin:2px 2px; }
+  #layers { left:50%; transform:translateX(-50%); bottom:calc(max(12px, env(safe-area-inset-bottom)) + 62px); padding:8px;
+            display:none; gap:6px; flex-wrap:wrap; justify-content:center; max-width:calc(100% - 24px); }
+  #legend { right:max(12px, env(safe-area-inset-right)); bottom:calc(max(12px, env(safe-area-inset-bottom)) + 62px);
+            padding:10px 12px; font-size:12px; max-height:48vh; overflow:auto; display:none; min-width:180px; }
+  #legend h4 { margin:0 0 6px; font-size:12px; font-weight:600; color:var(--muted); cursor:pointer; }
+  #legend .row { display:flex; align-items:center; gap:8px; padding:2px 0; }
+  #legend .row.click { cursor:pointer; } #legend .row.off { opacity:.35; }
+  #legend .sw { width:11px; height:11px; border-radius:3px; flex:none; }
+  #legend .n { margin-left:auto; padding-left:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -40,11 +50,17 @@
 <img id="prev" class="panel" alt="camera">
 <div id="bar" class="panel">
   <button id="vChase" class="on">Chase</button><button id="vTop">Top</button><button id="vFree">Free</button>
+  <span class="sep sem"></span>
+  <button id="mReal" class="on sem">Real</button><button id="mClasses" class="sem">Classes</button><button id="mScene" class="sem">Scene</button>
+  <button id="bLayers" class="sem">Layers</button>
+  <span class="sep"></span>
   <button id="bEdl" class="on" title="eye-dome lighting: depth shading of the points">Depth shading</button>
   <button id="bSize" title="point size">Points M</button>
   <button id="bCam">Camera</button><button id="bReset" title="clear the map">Reset</button>
   <button id="bFull">⛶</button>
 </div>
+<div id="layers" class="panel"></div>
+<div id="legend" class="panel"></div>
 <script type="module">
 // Reality View LIVE client: renders the map the server streams (rt/live.py) at the screen's own frame rate.
 // The map arrives in chunks (uint16 mm positions + uint8 colours); the car, the vehicles and the moving points with
@@ -56,9 +72,48 @@ import { KTX2Loader } from "three/addons/loaders/KTX2Loader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 
 const qs = new URLSearchParams(location.search);
-const dbg = window.__live = { chunks: 0, points: 0, frames: 0, fps: 0, errors: [], state: null, bytes: 0, ready: false };
+const dbg = window.__live = { chunks: 0, points: 0, frames: 0, fps: 0, errors: [], state: null, bytes: 0, ready: false,
+  tiles: 0, items: 0, scene: null, mode: "real" };
 const $ = (id) => document.getElementById(id);
 const mobile = matchMedia("(pointer:coarse)").matches;
+
+// ------------------------------------------------------------------------------------------------ language
+const LANG = (qs.get("lang") || navigator.language || "en").toLowerCase().startsWith("es") ? "es" : "en";
+const TXT = {
+  en: { chase: "Chase", top: "Top", free: "Free", shading: "Depth shading", points: "Points", camera: "Camera",
+    reset: "Reset", real: "Real", classes: "Classes", scene: "Scene", layers: "Layers", connecting: "connecting…",
+    reconnecting: "reconnecting…", waiting: "waiting for the server…", coast: "tracking lost: coasting",
+    view: "view", recon: "recon", map: "map", chunks: "chunks", things: "things", L_points: "Points",
+    L_street: "Street", L_buildings: "Buildings", L_structures: "Structures", L_vegetation: "Vegetation",
+    L_vehicles: "Vehicles", L_people: "People", around: "Around the car", classes_h: "Classes (tap to hide)",
+    road_m2: "Road", sidewalk_m2: "Sidewalks", terrain_m2: "Terrain", marking_m: "Lane markings", building: "Buildings",
+    pole: "Poles", traffic_sign: "Traffic signs", traffic_light: "Traffic lights", tree: "Trees", bush: "Bushes",
+    wall: "Walls", fence: "Fences", vehicles: "Vehicles" },
+  es: { chase: "Persecución", top: "Cenital", free: "Libre", shading: "Sombreado", points: "Puntos", camera: "Cámara",
+    reset: "Reiniciar", real: "Real", classes: "Clases", scene: "Escena", layers: "Capas", connecting: "conectando…",
+    reconnecting: "reconectando…", waiting: "esperando al servidor…", coast: "sin seguimiento: posición estimada",
+    view: "vista", recon: "reconstrucción", map: "mapa", chunks: "bloques", things: "elementos", L_points: "Puntos",
+    L_street: "Calle", L_buildings: "Edificios", L_structures: "Estructuras", L_vegetation: "Vegetación",
+    L_vehicles: "Vehículos", L_people: "Personas", around: "Alrededor del auto", classes_h: "Clases (toca para ocultar)",
+    road_m2: "Calzada", sidewalk_m2: "Aceras", terrain_m2: "Terreno", marking_m: "Marcas viales", building: "Edificios",
+    pole: "Postes", traffic_sign: "Señales", traffic_light: "Semáforos", tree: "Árboles", bush: "Arbustos",
+    wall: "Muros", fence: "Vallas", vehicles: "Vehículos" },
+};
+const CLASS_ES = { unlabeled: "sin clase", road: "calzada", lane_marking: "marca vial", sidewalk: "acera",
+  terrain: "terreno", building: "edificio", wall: "muro", fence: "valla", pole: "poste", traffic_light: "semáforo",
+  traffic_sign: "señal", vegetation: "vegetación", sky: "cielo", person: "persona", rider: "ciclista", car: "auto",
+  truck: "camión", bus: "autobús", train: "tren", motorcycle: "moto", bicycle: "bicicleta" };
+const tr = (k) => TXT[LANG][k] ?? TXT.en[k] ?? k;
+const className = (n) => (LANG === "es" ? CLASS_ES[n] || n : n.replace(/_/g, " "));
+document.documentElement.lang = LANG;
+
+// semantic classes: palette (sRGB 0..1, from the server's hello), which classes the points show, colour style
+const NCLS = 21;
+const PAL = Array.from({ length: NCLS }, () => new THREE.Vector3(0.5, 0.5, 0.5));
+const VIS = new Array(NCLS).fill(1);
+const SCENE_GROUND = { 1: [0.21, 0.22, 0.24], 2: [0.94, 0.94, 0.9], 3: [0.58, 0.58, 0.56], 4: [0.38, 0.45, 0.25] };
+const GPAL = Array.from({ length: NCLS }, (_, k) => new THREE.Vector3(...(SCENE_GROUND[k] || [0.3, 0.3, 0.3])));
+let colorMode = 0;                              // 0 real colours, 1 classes, 2 scene
 
 // ------------------------------------------------------------------------------------------------ renderer
 const canvas = $("c");
@@ -132,22 +187,31 @@ function resize() {
 // ------------------------------------------------------------------------------------------------ points
 let pointScale = 500, sizeMul = 1.0;
 const mats = new Map();                         // world size of a point -> shared material
-function pointMaterial(size) {
-  const key = size.toFixed(4);
+function pointMaterial(size, dyn = false) {
+  const key = size.toFixed(4) + (dyn ? "d" : "");
   if (mats.has(key)) return mats.get(key);
   const m = new THREE.ShaderMaterial({
     uniforms: { uSize: { value: size }, uMul: { value: sizeMul }, uScale: { value: pointScale },
-      uFog: { value: lin(SKY_HOR) }, uFogNear: { value: 60 }, uFogFar: { value: 160 } },
+      uFog: { value: lin(SKY_HOR) }, uFogNear: { value: 60 }, uFogFar: { value: 160 }, uMode: { value: colorMode },
+      uPal: { value: PAL }, uVis: { value: VIS }, uDyn: { value: dyn ? 1 : 0 } },
     vertexShader: `
-      uniform float uSize, uMul, uScale, uFogNear, uFogFar;
-      attribute vec3 color; varying vec3 vC; varying float vF;
+      uniform float uSize, uMul, uScale, uFogNear, uFogFar, uMode, uDyn;
+      uniform vec3 uPal[${NCLS}]; uniform float uVis[${NCLS}];
+      attribute vec3 color; attribute float cls; varying vec3 vC; varying float vF;
       vec3 lin(vec3 c){ return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
       void main(){
+        int k = int(cls + 0.5);
+        if (uDyn < 0.5 && uVis[k] < 0.5) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vF = 0.0; return; }
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mv;
         float d = max(-mv.z, 0.1);
         gl_PointSize = clamp(uSize * 1.55 * uMul * uScale / d, 1.5, 48.0);
-        vC = lin(color); vF = smoothstep(uFogNear, uFogFar, d);
+        vec3 c = lin(color);
+        if (uMode > 0.5 && uMode < 1.5 && uDyn < 0.5) {      // classes: the palette, shaded by the real brightness
+          float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          c = lin(uPal[k]) * (0.55 + 0.9 * sqrt(clamp(l, 0.0, 1.0)));
+        }
+        vC = c; vF = smoothstep(uFogNear, uFogFar, d);
       }`,
     fragmentShader: `
       uniform vec3 uFog; varying vec3 vC; varying float vF;
@@ -165,12 +229,14 @@ function setSizeMul(v) { sizeMul = v; for (const m of mats.values()) m.uniforms.
 let hello = null;
 const chunks = new Map();                       // "cx,cy,cz" -> {pts, n, lod, cx, cy}
 const world = new THREE.Group(); scene.add(world);
+const classCount = new Float64Array(NCLS);      // points per class in the client's map (the legend)
 function dropChunk(key) {
   const c = chunks.get(key); if (!c) return;
   world.remove(c.pts); c.pts.geometry.dispose(); chunks.delete(key); dbg.points -= c.n;
+  if (c.hist) for (let k = 0; k < NCLS; k++) classCount[k] -= c.hist[k];
 }
 function onChunk(buf, dv) {
-  const lod = dv.getUint8(1), cx = dv.getInt32(4, true), cy = dv.getInt32(8, true), cz = dv.getInt32(12, true);
+  const lod = dv.getUint8(1), flags = dv.getUint16(2, true), cx = dv.getInt32(4, true), cy = dv.getInt32(8, true), cz = dv.getInt32(12, true);
   const n = dv.getUint32(16, true), vs = dv.getFloat32(20, true);
   const key = cx + "," + cy + "," + cz;
   dropChunk(key);
@@ -178,6 +244,14 @@ function onChunk(buf, dv) {
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.BufferAttribute(new Uint16Array(buf, 24, n * 3), 3));        // mm, as floats
   g.setAttribute("color", new THREE.BufferAttribute(new Uint8Array(buf, 24 + n * 6, n * 3), 3, true));
+  let hist = null;
+  if (flags & 1) {                                                                                   // semantic classes
+    const cls = new Uint8Array(buf, 24 + n * 9, n);
+    g.setAttribute("cls", new THREE.BufferAttribute(cls, 1));
+    hist = new Float64Array(NCLS);
+    for (let i = 0; i < n; i++) hist[cls[i] < NCLS ? cls[i] : 0]++;
+    for (let k = 0; k < NCLS; k++) classCount[k] += hist[k];
+  }
   const half = hello.chunk * 500;                                                                    // in mm
   g.boundingSphere = new THREE.Sphere(new THREE.Vector3(half, half, half), half * 1.75);
   const pts = new THREE.Points(g, pointMaterial(vs));
@@ -185,15 +259,151 @@ function onChunk(buf, dv) {
   pts.position.set(cx * hello.chunk, cy * hello.chunk, cz * hello.chunk);
   pts.matrixAutoUpdate = false; pts.updateMatrix();
   world.add(pts);
-  chunks.set(key, { pts, n, lod, cx, cy });
+  chunks.set(key, { pts, n, lod, cx, cy, hist });
   dbg.points += n;
+}
+
+// ------------------------------------------------------------------------------------------------ street surface
+// tiles of cells (rv/live/scene.py): u8 class + i16 height (cm) per cell, drawn as flat quads in class colours
+const tileMat = new THREE.ShaderMaterial({
+  uniforms: { uMode: { value: 0 }, uPal: { value: PAL }, uGPal: { value: GPAL }, uFog: { value: lin(SKY_HOR) },
+    uFogNear: { value: 60 }, uFogFar: { value: 160 } },
+  vertexShader: `
+    uniform float uMode, uFogNear, uFogFar; uniform vec3 uPal[${NCLS}], uGPal[${NCLS}];
+    attribute float cls; varying vec3 vC; varying float vF;
+    vec3 lin(vec3 c){ return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+    void main(){
+      int k = int(cls + 0.5);
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * mv;
+      vC = uMode > 1.5 ? lin(uGPal[k]) : lin(uPal[k]) * 0.8;
+      vF = smoothstep(uFogNear, uFogFar, -mv.z);
+    }`,
+  fragmentShader: `uniform vec3 uFog; varying vec3 vC; varying float vF; void main(){ gl_FragColor = vec4(mix(vC, uFog, vF), 1.0); }`,
+  polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+});
+const tiles = new Map(); const tileGroup = new THREE.Group(); scene.add(tileGroup);
+function dropTile(key) {
+  const m = tiles.get(key); if (!m) return;
+  tileGroup.remove(m); m.geometry.dispose(); tiles.delete(key); dbg.tiles = tiles.size;
+}
+function onTile(buf, dv) {
+  const T = dv.getUint16(2, true), tx = dv.getInt32(4, true), ty = dv.getInt32(8, true), cell = dv.getFloat32(12, true);
+  const cls = new Uint8Array(buf, 16, T * T), z = new Int16Array(buf, 16 + T * T, T * T);
+  const key = tx + "," + ty;
+  dropTile(key);
+  let n = 0; for (let i = 0; i < T * T; i++) if (cls[i]) n++;
+  if (!n) return;
+  const P = new Float32Array(n * 18), C = new Float32Array(n * 6), x0 = tx * T * cell, y0 = ty * T * cell;
+  let q = 0;
+  for (let j = 0; j < T; j++) for (let i = 0; i < T; i++) {
+    const k = cls[j * T + i]; if (!k) continue;
+    const zz = z[j * T + i] / 100 + (k === 2 ? 0.03 : 0.0), xa = x0 + i * cell, ya = y0 + j * cell, xb = xa + cell, yb = ya + cell;
+    P.set([xa, ya, zz, xb, ya, zz, xb, yb, zz, xa, ya, zz, xb, yb, zz, xa, yb, zz], q * 18);
+    C.fill(k, q * 6, q * 6 + 6); q++;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(P, 3)); g.setAttribute("cls", new THREE.BufferAttribute(C, 1));
+  g.computeBoundingSphere();
+  const m = new THREE.Mesh(g, tileMat); m.userData.c = [(tx + 0.5) * T * cell, (ty + 0.5) * T * cell];
+  tileGroup.add(m); tiles.set(key, m); dbg.tiles = tiles.size;
+}
+
+// ------------------------------------------------------------------------------------------------ scene things
+// buildings, walls, fences (segments, extruded), poles, traffic signs and lights, trees, bushes; id -> object
+const layerGroups = { buildings: new THREE.Group(), structures: new THREE.Group(), vegetation: new THREE.Group() };
+for (const g of Object.values(layerGroups)) scene.add(g);
+const KIND_LAYER = { building: "buildings", wall: "structures", fence: "structures", pole: "structures",
+  traffic_sign: "structures", traffic_light: "structures", tree: "vegetation", bush: "vegetation" };
+const things = new Map();
+const GEO = {};
+function geo(name) {
+  if (!GEO[name]) {
+    if (name === "cyl") GEO[name] = new THREE.CylinderGeometry(1, 1, 1, 10).rotateX(Math.PI / 2).translate(0, 0, 0.5);
+    else if (name === "box") GEO[name] = new THREE.BoxGeometry(1, 1, 1);
+    else if (name === "edges") GEO[name] = new THREE.EdgesGeometry(geo("box"));
+    else if (name === "ball") GEO[name] = new THREE.IcosahedronGeometry(1, 1);
+  }
+  return GEO[name];
+}
+const MATS = new Map();
+function mat(key, make) { if (!MATS.has(key)) MATS.set(key, make()); return MATS.get(key); }
+const srgb = (c) => new THREE.Color().setRGB(c[0] / 255, c[1] / 255, c[2] / 255, THREE.SRGBColorSpace);
+const q16 = (c) => (c ? c.map((v) => Math.round(v / 16) * 16) : null);
+const edgeMat = new THREE.LineBasicMaterial({ color: 0x2a2f36, transparent: true, opacity: 0.55 });
+function std(color, extra = {}) { return new THREE.MeshStandardMaterial({ color, roughness: 0.85, metalness: 0.05, ...extra }); }
+function part(g, geom, m, sx, sy, sz, x, y, z, yaw = 0) {
+  const o = new THREE.Mesh(geom, m); o.scale.set(sx, sy, sz); o.position.set(x, y, z); o.rotation.z = yaw; g.add(o); return o;
+}
+function buildThing(it) {
+  const g = new THREE.Group();
+  if (it.x0 !== undefined) {                                                   // a segment: building front, wall, fence
+    const dx = it.x1 - it.x0, dy = it.y1 - it.y0, L = Math.max(Math.hypot(dx, dy), 0.1), yaw = Math.atan2(dy, dx);
+    const nx = -dy / L, ny = dx / L, mx = (it.x0 + it.x1) / 2, my = (it.y0 + it.y1) / 2;
+    let depth = 0.3, m;
+    if (it.kind === "building") {
+      depth = 7;                                                               // the front, extruded away from the street
+      const side = Math.sign(nx * (mx - pose.p.x) + ny * (my - pose.p.y)) || 1;
+      const c = q16(it.color);
+      m = mat("b" + c, () => { const col = c ? srgb(c).lerp(new THREE.Color(0.62, 0.62, 0.62), 0.3).multiplyScalar(0.85) : new THREE.Color(0.6, 0.6, 0.6); return std(col); });
+      const o = part(g, geo("box"), m, L, depth, it.h, mx + nx * side * depth / 2, my + ny * side * depth / 2, it.z + it.h / 2, yaw);
+      o.add(new THREE.LineSegments(geo("edges"), edgeMat));
+    } else if (it.kind === "wall") {
+      m = mat("wall", () => std(new THREE.Color(0.62, 0.6, 0.56)));
+      part(g, geo("box"), m, L, 0.3, it.h, mx, my, it.z + it.h / 2, yaw);
+    } else {
+      m = mat("fence", () => std(new THREE.Color(0.25, 0.28, 0.27), { transparent: true, opacity: 0.55, depthWrite: false }));
+      part(g, geo("box"), m, L, 0.06, it.h, mx, my, it.z + it.h / 2, yaw);
+    }
+    return g;
+  }
+  const metal = mat("metal", () => std(new THREE.Color(0.55, 0.57, 0.6), { roughness: 0.5, metalness: 0.5 }));
+  if (it.kind === "pole") part(g, geo("cyl"), metal, 0.08, 0.08, it.h, 0, 0, 0);
+  else if (it.kind === "traffic_sign") {
+    const head = it.head ?? it.h - 0.4;
+    part(g, geo("cyl"), metal, 0.04, 0.04, head + 0.3, 0, 0, 0);
+    const c = q16(it.color) || [40, 90, 190];
+    part(g, geo("box"), mat("s" + c, () => std(srgb(c).multiplyScalar(1.3), { roughness: 0.4 })), 0.05, 0.75, 0.75, 0, 0, head, it.yaw ?? 0);
+  } else if (it.kind === "traffic_light") {
+    const head = it.head ?? it.h - 0.5, yaw = it.yaw ?? 0, fx = Math.cos(yaw) * 0.18, fy = Math.sin(yaw) * 0.18;
+    part(g, geo("cyl"), metal, 0.07, 0.07, Math.max(head - 0.45, 0.5), 0, 0, 0);
+    part(g, geo("box"), mat("tl", () => std(new THREE.Color(0.07, 0.07, 0.08))), 0.32, 0.36, 0.95, 0, 0, head, yaw);
+    [[0xff3b30, 0.28], [0xffb020, 0], [0x34c759, -0.28]].forEach(([col, dz]) =>
+      part(g, geo("ball"), mat("lamp" + col, () => std(new THREE.Color(col), { emissive: new THREE.Color(col), emissiveIntensity: 0.55 })),
+        0.085, 0.085, 0.085, fx, fy, head + dz));
+  } else if (it.kind === "tree") {
+    const r = Math.min(Math.max(it.r ?? 1.5, 0.8), 5), H = Math.max(it.h, 2), c = q16(it.color) || [70, 120, 60];
+    part(g, geo("cyl"), mat("trunk", () => std(new THREE.Color(0.3, 0.21, 0.14))), 0.13, 0.13, Math.max(H - 1.4 * r, 0.8), 0, 0, 0);
+    part(g, geo("ball"), mat("v" + c, () => std(srgb(c).multiplyScalar(1.15), { flatShading: true })), r, r, r * 0.85, 0, 0, Math.max(H - r * 0.85, r * 0.85));
+  } else if (it.kind === "bush") {
+    const c = q16(it.color) || [70, 120, 60];
+    part(g, geo("ball"), mat("v" + c, () => std(srgb(c).multiplyScalar(1.15), { flatShading: true })),
+      Math.max(it.L ?? 1, 0.4) / 2, Math.max(it.W ?? 1, 0.4) / 2, Math.max(it.h, 0.4) / 2, 0, 0, Math.max(it.h, 0.4) / 2, it.yaw ?? 0);
+  }
+  g.position.set(it.x, it.y, it.z);
+  return g;
+}
+function onScene(m) {
+  dbg.scene = m; dbg.items = m.items.length;
+  const seen = new Set();
+  for (const it of m.items) {
+    seen.add(it.id);
+    const sig = it.kind + "|" + ["x", "y", "x0", "y0", "x1", "y1", "z", "h", "head", "r", "yaw"].map((k) => (it[k] === undefined ? "" : it[k].toFixed(1))).join(",");
+    const old = things.get(it.id);
+    if (old && old.sig === sig) continue;
+    if (old) old.group.remove(old.obj);
+    const group = layerGroups[KIND_LAYER[it.kind] || "structures"], obj = buildThing(it);
+    group.add(obj); things.set(it.id, { obj, sig, group });
+  }
+  for (const [id, t] of things) if (!seen.has(id)) { t.group.remove(t.obj); things.delete(id); }
+  updateLegend();
 }
 // moving things (people, unclassified movers): one buffer, replaced every frame
 const dynGeo = new THREE.BufferGeometry();
 dynGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3), 3));
 dynGeo.setAttribute("color", new THREE.BufferAttribute(new Uint8Array(3), 3, true));
 dynGeo.setDrawRange(0, 0);
-const dynPts = new THREE.Points(dynGeo, pointMaterial(0.1)); dynPts.frustumCulled = false; scene.add(dynPts);
+const dynPts = new THREE.Points(dynGeo, pointMaterial(0.1, true)); dynPts.frustumCulled = false; scene.add(dynPts);
 function onDyn(buf, dv) {
   const n = dv.getUint32(4, true), ox = dv.getFloat32(8, true), oy = dv.getFloat32(12, true), oz = dv.getFloat32(16, true);
   const q = new Int16Array(buf, 20, n * 3), p = new Float32Array(n * 3);
@@ -415,8 +625,10 @@ function connect() {
   ws = new WebSocket(url); ws.binaryType = "arraybuffer";
   ws.onopen = () => { retry = 0; $("conn").style.display = "none"; ws.send(JSON.stringify({ type: "hello", preview: wantPreview })); };
   ws.onclose = () => {
-    $("conn").style.display = "flex"; $("conn").textContent = "reconnecting…";
+    $("conn").style.display = "flex"; $("conn").textContent = tr("reconnecting");
     for (const k of [...chunks.keys()]) dropChunk(k);
+    for (const k of [...tiles.keys()]) dropTile(k);
+    for (const [id, t] of things) { t.group.remove(t.obj); things.delete(id); }
     setTimeout(connect, Math.min(5000, 300 * 2 ** retry++));
   };
   ws.onmessage = (ev) => {
@@ -426,12 +638,17 @@ function connect() {
         hello = m; dbg.hello = m; loadCar(m.car || {});
         groundMat.uniforms.uR.value = m.radius; ground.scale.setScalar(m.radius);
         scene.fog.near = m.radius * 0.7; scene.fog.far = m.radius * 1.9;
-        for (const mt of mats.values()) { mt.uniforms.uFogNear.value = scene.fog.near; mt.uniforms.uFogFar.value = scene.fog.far; }
+        for (const mt of [...mats.values(), tileMat]) { mt.uniforms.uFogNear.value = scene.fog.near; mt.uniforms.uFogFar.value = scene.fog.far; }
+        (m.palette || []).forEach((c, k) => { if (k < NCLS) PAL[k].set(c[0] / 255, c[1] / 255, c[2] / 255); });
+        for (const el of document.querySelectorAll(".sem")) el.style.display = m.sem ? "" : "none";
+        buildLayerButtons(); setMode(qs.get("mode") || mode);
+      } else if (m.type === "scene") {
+        onScene(m);
       } else if (m.type === "frame") {
         lastState = m; dbg.state = m; dbg.frames++;
         addState(m);
         setTracks(m.tracks || [], performance.now() / 1000);
-        if (m.road) groundMat.uniforms.uCol.value.setRGB(m.road[0] / 255 * 0.8, m.road[1] / 255 * 0.8, m.road[2] / 255 * 0.8, THREE.SRGBColorSpace);
+        if (m.road && mode !== "scene") groundMat.uniforms.uCol.value.setRGB(m.road[0] / 255 * 0.8, m.road[1] / 255 * 0.8, m.road[2] / 255 * 0.8, THREE.SRGBColorSpace);
       }
       return;
     }
@@ -440,6 +657,8 @@ function connect() {
     if (type === 1 && hello) onChunk(buf, dv);
     else if (type === 2) dropChunk(dv.getInt32(4, true) + "," + dv.getInt32(8, true) + "," + dv.getInt32(12, true));
     else if (type === 3) onDyn(buf, dv);
+    else if (type === 5) onTile(buf, dv);
+    else if (type === 6) dropTile(dv.getInt32(4, true) + "," + dv.getInt32(8, true));
     else if (type === 4) {
       const url = URL.createObjectURL(new Blob([new Uint8Array(buf, 4)], { type: "image/jpeg" }));
       $("prev").src = url; if (prevUrl) URL.revokeObjectURL(prevUrl); prevUrl = url;
@@ -450,9 +669,83 @@ function connect() {
 
 // ------------------------------------------------------------------------------------------------ UI
 $("vChase").onclick = () => setView("chase"); $("vTop").onclick = () => setView("top"); $("vFree").onclick = () => setView("free");
-$("bEdl").onclick = () => { const on = !$("bEdl").classList.contains("on"); $("bEdl").classList.toggle("on", on); post.uniforms.uEdl.value = on ? 1 : 0; };
+$("bEdl").onclick = () => { const on = !$("bEdl").classList.contains("on"); $("bEdl").classList.toggle("on", on); post.uniforms.uEdl.value = on ? (mode === "scene" ? 0.45 : 1) : 0; };
 const SIZES = [["S", 0.75], ["M", 1.0], ["L", 1.4]]; let sizeI = 1;
-$("bSize").onclick = () => { sizeI = (sizeI + 1) % 3; $("bSize").textContent = "Points " + SIZES[sizeI][0]; setSizeMul(SIZES[sizeI][1]); };
+$("bSize").onclick = () => { sizeI = (sizeI + 1) % 3; $("bSize").textContent = tr("points") + " " + SIZES[sizeI][0]; setSizeMul(SIZES[sizeI][1]); };
+for (const [id, k] of [["vChase", "chase"], ["vTop", "top"], ["vFree", "free"], ["bEdl", "shading"], ["bCam", "camera"],
+  ["bReset", "reset"], ["mReal", "real"], ["mClasses", "classes"], ["mScene", "scene"], ["bLayers", "layers"]]) $(id).textContent = tr(k);
+$("bSize").textContent = tr("points") + " M"; $("conn").textContent = tr("connecting");
+
+// ------------------------------------------------------------------------------------------------ style, layers, legend
+// Real: the map's own colours. Classes: every point in its class colour, the street surface under it. Scene: the
+// street as a clean model - surface, building blocks, structures, trees - with the vehicles and people.
+const LAYERS = ["points", "street", "buildings", "structures", "vegetation", "vehicles", "people"];
+const MODE_LAYERS = {
+  real: { points: 1, street: 0, buildings: 0, structures: 0, vegetation: 0, vehicles: 1, people: 1 },
+  classes: { points: 1, street: 1, buildings: 0, structures: 0, vegetation: 0, vehicles: 1, people: 1 },
+  scene: { points: 0, street: 1, buildings: 1, structures: 1, vegetation: 1, vehicles: 1, people: 1 },
+};
+let mode = "real", legendOpen = !mobile;
+const layerOn = { ...MODE_LAYERS.real };
+function applyLayers() {
+  world.visible = !!layerOn.points; tileGroup.visible = !!layerOn.street;
+  layerGroups.buildings.visible = !!layerOn.buildings; layerGroups.structures.visible = !!layerOn.structures;
+  layerGroups.vegetation.visible = !!layerOn.vegetation; trafficGroup.visible = !!layerOn.vehicles; dynPts.visible = !!layerOn.people;
+  ground.visible = true;                         // under the street tiles in the other styles: no holes show through
+  if (mode === "scene") groundMat.uniforms.uCol.value.setRGB(GPAL[1].x, GPAL[1].y, GPAL[1].z, THREE.SRGBColorSpace);
+  post.uniforms.uEdl.value = $("bEdl").classList.contains("on") ? (mode === "scene" ? 0.45 : 1.0) : 0.0;
+  for (const L of LAYERS) { const b = $("L_" + L); if (b) b.classList.toggle("on", !!layerOn[L]); }
+}
+function buildLayerButtons() {
+  const el = $("layers"); el.innerHTML = "";
+  for (const L of LAYERS) {
+    const b = document.createElement("button"); b.id = "L_" + L; b.textContent = tr("L_" + L);
+    b.onclick = () => { layerOn[L] = layerOn[L] ? 0 : 1; applyLayers(); }; el.appendChild(b);
+  }
+  applyLayers();
+}
+function setMode(m) {
+  if (!MODE_LAYERS[m]) m = "real";
+  mode = m; dbg.mode = m; colorMode = { real: 0, classes: 1, scene: 2 }[m];
+  for (const mt of mats.values()) mt.uniforms.uMode.value = colorMode;
+  tileMat.uniforms.uMode.value = colorMode;
+  for (const [id, n] of [["mReal", "real"], ["mClasses", "classes"], ["mScene", "scene"]]) $(id).classList.toggle("on", n === m);
+  Object.assign(layerOn, MODE_LAYERS[m]); applyLayers(); updateLegend();
+}
+$("mReal").onclick = () => setMode("real"); $("mClasses").onclick = () => setMode("classes"); $("mScene").onclick = () => setMode("scene");
+$("bLayers").onclick = () => { const el = $("layers"), on = el.style.display !== "flex"; el.style.display = on ? "flex" : "none"; $("bLayers").classList.toggle("on", on); };
+const css = (v) => `rgb(${Math.round(v.x * 255)},${Math.round(v.y * 255)},${Math.round(v.z * 255)})`;
+const fmt = (v) => (v >= 10000 ? (v / 1000).toFixed(0) + "k" : v >= 1000 ? (v / 1000).toFixed(1) + "k" : String(Math.round(v)));
+function updateLegend() {
+  const el = $("legend");
+  if (!hello || !hello.sem) { el.style.display = "none"; return; }
+  el.style.display = "block";
+  let html = "";
+  if (mode === "classes") {
+    html += `<h4 data-t>${tr("classes_h")}</h4>`;
+    if (legendOpen) (hello.classes || []).forEach((n, k) => {
+      if (classCount[k] < 1 && VIS[k]) return;
+      html += `<div class="row click${VIS[k] ? "" : " off"}" data-k="${k}"><span class="sw" style="background:${css(PAL[k])}"></span>` +
+        `${className(n)}<span class="n">${fmt(classCount[k])}</span></div>`;
+    });
+  } else {
+    html += `<h4 data-t>${tr("around")}</h4>`;
+    const c = (dbg.scene && dbg.scene.counts) || {};
+    const veh = (lastState && lastState.tracks) ? lastState.tracks.length : 0;
+    const V = (r, g, b) => new THREE.Vector3(r, g, b);
+    const rows = [["road_m2", V(0.33, 0.34, 0.37), "m²"], ["sidewalk_m2", GPAL[3], "m²"], ["terrain_m2", GPAL[4], "m²"],
+      ["marking_m", GPAL[2], "m"], ["building", V(0.72, 0.72, 0.72)], ["wall", V(0.62, 0.6, 0.56)], ["fence", V(0.45, 0.5, 0.48)],
+      ["pole", V(0.6, 0.62, 0.66)], ["traffic_sign", PAL[10]], ["traffic_light", PAL[9]], ["tree", V(0.35, 0.62, 0.3)], ["bush", V(0.35, 0.62, 0.3)]];
+    if (legendOpen) {
+      for (const [k, col, unit] of rows) if (c[k]) html += `<div class="row"><span class="sw" style="background:${css(col)}"></span>${tr(k)}` +
+        `<span class="n">${fmt(c[k])}${unit ? " " + unit : ""}</span></div>`;
+      if (veh) html += `<div class="row"><span class="sw" style="background:${css(V(0.2, 0.45, 0.95))}"></span>${tr("vehicles")}<span class="n">${veh}</span></div>`;
+    }
+  }
+  el.innerHTML = html;
+  el.querySelector("[data-t]").onclick = () => { legendOpen = !legendOpen; updateLegend(); };
+  for (const r of el.querySelectorAll(".row.click")) r.onclick = () => { const k = +r.dataset.k; VIS[k] = VIS[k] ? 0 : 1; updateLegend(); };
+}
 $("bCam").onclick = () => {
   wantPreview = !wantPreview; $("bCam").classList.toggle("on", wantPreview); $("prev").style.display = wantPreview ? "block" : "none";
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "preview", on: wantPreview }));
@@ -466,17 +759,18 @@ if (qs.get("view")) setView(qs.get("view"));
 if (qs.get("edl") === "0") $("bEdl").click();
 
 function statusText(now) {
-  const s = lastState; if (!s) return "waiting for the server…";
+  const s = lastState; if (!s) return tr("waiting");
   const ms = s.ms || {}, lines = [];
   const stage = (k) => (ms[k] !== undefined ? `${k} ${ms[k].toFixed(0)}` : null);
-  lines.push(`view ${dbg.fps.toFixed(0)} fps · recon ${s.fps.toFixed(1)} Hz · ${s.latency_ms.toFixed(0)} ms`);
-  lines.push(`map ${(dbg.points / 1e6).toFixed(2)}M pts · ${chunks.size} chunks · ${(rxRate / 1e6).toFixed(1)} MB/s`);
-  lines.push(["depth", "seg", "vo", "fuse", "track"].map(stage).filter(Boolean).join(" · ") + " ms");
+  lines.push(`${tr("view")} ${dbg.fps.toFixed(0)} fps · ${tr("recon")} ${s.fps.toFixed(1)} Hz · ${s.latency_ms.toFixed(0)} ms`);
+  lines.push(`${tr("map")} ${(dbg.points / 1e6).toFixed(2)}M pts · ${chunks.size} ${tr("chunks")} · ${(rxRate / 1e6).toFixed(1)} MB/s`);
+  lines.push(["depth", "seg", "sem", "vo", "fuse", "track", "scene"].map(stage).filter(Boolean).join(" · ") + " ms");
+  if (dbg.scene) lines.push(`${tr("scene").toLowerCase()} ${dbg.items} ${tr("things")} · ${tiles.size} tiles`);
   const cams = (s.cams || []).map((c) => (c.error ? `<span class="b">${c.name}: ${c.error}</span>` :
     `${c.name} ${c.fps_in.toFixed(0)} fps`)).join(" · ");
   lines.push(cams);
   if (s.status && s.status !== "live") lines.push(`<span class="w">${s.status}</span>`);
-  else if (s.vo === "coast") lines.push(`<span class="w">tracking lost: coasting</span>`);
+  else if (s.vo === "coast") lines.push(`<span class="w">${tr("coast")}</span>`);
   if (s.error) lines.push(`<span class="b">${s.error}</span>`);
   return lines.join("\n");
 }
@@ -497,6 +791,10 @@ function frame(now) {
         const dx = (c.cx + 0.5) * hello.chunk - pose.p.x, dy = (c.cy + 0.5) * hello.chunk - pose.p.y;
         if (dx * dx + dy * dy > r * r) dropChunk(k);
       }
+      for (const [k, m] of tiles) {
+        const dx = m.userData.c[0] - pose.p.x, dy = m.userData.c[1] - pose.p.y;
+        if (dx * dx + dy * dy > r * r) dropTile(k);
+      }
     }
   }
   animateTracks(dt);
@@ -508,6 +806,8 @@ function frame(now) {
     dbg.fps = fpsN * 1000 / (now - fpsT); fpsN = 0; fpsT = now;
     rxRate = rxBytes * 1000 / (now - rxT); rxBytes = 0; rxT = now;
     $("status").innerHTML = statusText(now);
+    if (hello && hello.sem && mode === "classes") updateLegend();
+    if (hello && hello.sem) applyLayers();
     // keep the frame rate: lower the render resolution when slow, raise it back when there is room
     if (dbg.fps < 40) slow++; else slow = 0;
     if (dbg.fps > 57) fast++; else fast = 0;

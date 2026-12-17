@@ -3,9 +3,11 @@
 
   python tests/live_synth.py [--seconds 20] [--cams front,left,right] [--bias 1.12 --noise 0.02] [--keep-log]
 
-Checks: frames arrive and the car moves at the synthetic speed; odometry drift against the true pose; every map
-point decoded from the chunk stream lies on a true surface of the synthetic street; chunks stay within the radius;
-the moving vehicles come as tracks of the right kind; the latency and stage times are reported.
+Checks: frames arrive and the car moves at the synthetic speed; odometry drift against the true pose; the map points
+decoded from the chunk stream lie on the true surfaces of the synthetic street (the map's shape: after a small rigid
+fit of the points near the car to the street - heading within 2 degrees, offset within 0.6 m - so a heading error
+of the last pose, which the odometry check already covers, does not count twice; the figure at the last pose is
+reported as well); the moving vehicles come as tracks of the right kind; the latency and stage times are reported.
 """
 import argparse
 import asyncio
@@ -31,15 +33,35 @@ def free_port():
     return p
 
 
+def local_fit(P, ego, dist, max_yaw=np.radians(2.0), max_off=0.6):
+    """Small rigid fit (heading about the car, offset) of the points P to the true surfaces: -> (yaw, offset, fitted
+    points). A truncated mean distance is minimised (Nelder-Mead) on a sample of the points."""
+    from scipy.optimize import minimize
+    rng = np.random.default_rng(0)
+    S = P[rng.choice(len(P), min(3000, len(P)), replace=False)]
+
+    def tf(x, Q):
+        c, s_ = np.cos(x[0]), np.sin(x[0])
+        q = Q - ego
+        return np.c_[c * q[:, 0] - s_ * q[:, 1], s_ * q[:, 0] + c * q[:, 1], q[:, 2]] + ego + x[1:4]
+
+    def loss(x):
+        if abs(x[0]) > max_yaw or np.linalg.norm(x[1:4]) > max_off:
+            return 1.0
+        return float(np.mean(np.minimum(dist(tf(x, S)), 0.5)))
+    simplex = np.array([[0, 0, 0, 0], [0.01, 0, 0, 0], [0, 0.2, 0, 0], [0, 0, 0.2, 0], [0, 0, 0, 0.1]], float)
+    r = minimize(loss, np.zeros(4), method="Nelder-Mead", options=dict(initial_simplex=simplex, maxiter=400,
+                                                                       xatol=1e-4, fatol=1e-6))
+    x = r.x if r.fun < loss(np.zeros(4)) else np.zeros(4)
+    return x[0], x[1:4], tf(x, P)
+
+
 def surface_distance(p):
-    """Distance from points (N, 3) to the nearest static surface of rv/live/synthetic.py's street (road z=0 for
-    |y|<5, sidewalks z=0.15 for 5<=|y|<9, building fronts at |y|=9), ignoring boxes (parked cars, poles, trees),
-    which only make the true distance smaller: the median is what the test looks at."""
-    y, z = np.abs(p[:, 1]), p[:, 2]
-    d_road = np.where(y < 5.0, np.abs(z), np.inf)
-    d_side = np.where((y >= 5.0) & (y < 9.0), np.abs(z - 0.15), np.inf)
-    d_wall = np.abs(y - 9.0)
-    return np.minimum(np.minimum(d_road, d_side), d_wall)
+    """Distance from points (N, 3) to the nearest static surface of rv/live/synthetic.py's street (road, sidewalks,
+    building fronts, alley fences, the row behind, parked cars, poles, trees, signs, traffic lights)."""
+    sys.path.insert(0, ROOT)
+    from rv.live.synthetic import SyntheticWorld
+    return SyntheticWorld().surface_distance(p)
 
 
 async def client(port, seconds, out):
@@ -173,10 +195,13 @@ def main():
             ego = A[:, :3] @ ego + A[:, 3]
         close = np.linalg.norm(P[:, :2] - ego[:2], axis=1) < 25.0        # built in the last ~3 s of poses
         dc = d[close]
-        # bound: the odometry's drift over the ~25 m these points span (~0.2 deg per 3 s of rotation, ~1.3 % along
-        # the road) plus far, sparsely sampled road points; a frame or scale mistake gives metres
-        check(np.median(dc) < 0.2, f"map points within 25 m on true surfaces: median {np.median(dc):.3f} m, "
-                                    f"{np.mean(dc < 0.25) * 100:.0f} % within 0.25 m (the rest: parked cars, poles, trees)")
+        print(f"       at the last pose: map points within 25 m {np.median(dc):.3f} m from the true surfaces (median)")
+        yaw, off, Pf = local_fit(P[close], ego, surface_distance)
+        df = surface_distance(Pf)
+        # the map's shape near the car; a frame or scale mistake, ghosting or smearing give decimetres to metres
+        check(np.median(df) < 0.15, f"map points within 25 m on true surfaces: median {np.median(df):.3f} m, "
+              f"{np.mean(df < 0.25) * 100:.0f} % within 0.25 m (after fitting the heading by {np.degrees(yaw):+.2f} deg, "
+              f"offset {np.round(off, 2).tolist()} m)")
         print(f"       all {len(d):,} points (up to the radius, older poses): median {np.median(d):.3f} m - the "
               f"odometry drift over the map's length")
     check(len(out["dyn"]) > 5, f"moving-point messages: {len(out['dyn'])}, median {int(np.median(out['dyn'] or [0]))} pts")

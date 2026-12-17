@@ -3,6 +3,9 @@ that it receives and draws the map, and save a screenshot. Needs google-chrome /
 (scripts/fetch_vendor.sh) or internet access for the three.js CDN.
 
   python tests/live_browser.py [--seconds 14] [--out /tmp/live_view.png] [--view chase|top|free]
+                               [--mode real|classes|scene] [--cams front,left,right] [--lang es]
+
+With --mode classes or scene it also checks the semantic layer: chunks with classes, street tiles, scene things.
 """
 import argparse
 import asyncio
@@ -77,7 +80,9 @@ async def cdp_session(dbg_port, url, seconds, shot, size):
                 r = await call("Runtime.evaluate", returnByValue=True, expression=(
                     "JSON.stringify(window.__live ? {ready:__live.ready, chunks:__live.chunks, points:__live.points,"
                     " frames:__live.frames, fps:__live.fps, errors:__live.errors, bytes:__live.bytes,"
-                    " pr:__live.pixelRatio, status:document.getElementById('status').innerText} : null)"))
+                    " pr:__live.pixelRatio, status:document.getElementById('status').innerText, tiles:__live.tiles,"
+                    " items:__live.items, mode:__live.mode, counts:__live.scene && __live.scene.counts,"
+                    " legend:document.getElementById('legend').innerText} : null)"))
                 state = json.loads(r["result"]["value"]) if r and "result" in r and r["result"].get("value") else None
             shot_r = await call("Page.captureScreenshot", format="png")
             with open(shot, "wb") as f:
@@ -92,6 +97,9 @@ def main():
     ap.add_argument("--view", default="chase")
     ap.add_argument("--size", default="1280x720")
     ap.add_argument("--cams", default="front")
+    ap.add_argument("--mode", default="real", help="real | classes | scene")
+    ap.add_argument("--lang", default="", help="client language (es | en; default: the browser's)")
+    ap.add_argument("--extra", default="", help="more rt/live.py arguments")
     a = ap.parse_args()
     chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
     if not chrome:
@@ -100,6 +108,7 @@ def main():
     cmd = [sys.executable, os.path.join(ROOT, "rt", "live.py"), "--port", str(port), "--host", "127.0.0.1", "--preset", "cpu"]
     for i, c in enumerate(a.cams.split(",")):
         cmd += ["--cam", "synth" if i == 0 else f"synth:{c}"]
+    cmd += a.extra.split()
     srv = subprocess.Popen(cmd, stdout=open("/tmp/live_browser_server.log", "w"), stderr=subprocess.STDOUT)
     prof = tempfile.mkdtemp(prefix="chrome_live_")
     size = tuple(int(v) for v in a.size.split("x"))
@@ -112,7 +121,8 @@ def main():
                                f"--user-data-dir={prof}", f"--window-size={size[0]},{size[1]}", "--mute-audio",
                                "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_port(dport, 30)
-        state, logs = asyncio.run(cdp_session(dport, f"http://127.0.0.1:{port}/?view={a.view}", a.seconds, a.out, size))
+        url = f"http://127.0.0.1:{port}/?view={a.view}&mode={a.mode}" + (f"&lang={a.lang}" if a.lang else "")
+        state, logs = asyncio.run(cdp_session(dport, url, a.seconds, a.out, size))
     finally:
         if br:
             br.terminate()
@@ -128,6 +138,8 @@ def main():
         print("console:", l[:300])
     ok = bool(state and state["ready"] and state["chunks"] > 3 and state["points"] > 5000 and state["frames"] > 20
               and not state["errors"] and not bad)
+    if a.mode in ("classes", "scene"):
+        ok &= bool(state and state["mode"] == a.mode and state["tiles"] > 2 and state["items"] > 3)
     print(f"screenshot: {a.out}")
     print("PASS" if ok else "FAILED")
     sys.exit(0 if ok else 1)

@@ -4,11 +4,16 @@ Sources (all keep ONLY their newest frame, so a slow pipeline drops frames inste
 bounded by one processing step, never by a growing buffer):
 
   OpenCVSource    USB webcams and dashcams (V4L2), RTSP / HTTP streams (IP cameras, Wi-Fi dashcams, OBS), video
-                  files played back in real time, and GStreamer pipelines ("gst:..."; on a Jetson the hardware
-                  decoders and CSI cameras, see gst_pipeline()).
+                  files or playlists of them played back in real time, and GStreamer pipelines ("gst:..."; on a
+                  Jetson the hardware decoders and CSI cameras, see gst_pipeline()).
   IngestSource    JPEG frames pushed over a WebSocket, e.g. a phone camera (rt/cam.html). They are decoded only
                   when the pipeline actually uses one.
-  SyntheticSource rv/live/synthetic.py: a street with ground-truth depth, labels and poses.
+  ReplaySource    the images of a recorded multi-camera drive (rv/sources.py: Argoverse 2, nuScenes, rig folders)
+                  at their timestamps, with the true ego pose (and ground-truth depth / classes when a rig has them).
+  SyntheticSource rv/live/synthetic.py: a street with ground-truth depth, labels, classes and poses.
+
+Sources that replay one recording (the video files of several cameras of the same drive, a dataset's cameras) share
+a PlaybackClock: they start together and pace their frames by media time, so the cameras stay in step.
 
 CameraModel holds the intrinsics (and lens distortion, pinhole or fisheye, from tools/calibrate_camera.py) and
 builds the maps that turn a raw frame into the small, undistorted, centred pinhole image the depth network sees.
@@ -28,21 +33,22 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflag
 class Frame:
     """One captured image. `t` is time.monotonic() at capture (pushed frames: at arrival)."""
 
-    __slots__ = ("t", "seq", "_bgr", "_rgb", "jpeg", "depth", "labels", "gt_pose", "meta")
+    __slots__ = ("t", "seq", "_bgr", "_rgb", "jpeg", "depth", "labels", "sem", "gt_pose", "meta")
 
-    def __init__(self, t, seq, bgr=None, rgb=None, jpeg=None, depth=None, labels=None, gt_pose=None, meta=None):
+    def __init__(self, t, seq, bgr=None, rgb=None, jpeg=None, depth=None, labels=None, sem=None, gt_pose=None,
+                 meta=None):
         self.t, self.seq = t, seq
         self._bgr, self._rgb, self.jpeg = bgr, rgb, jpeg
-        self.depth, self.labels, self.gt_pose, self.meta = depth, labels, gt_pose, meta
+        self.depth, self.labels, self.sem, self.gt_pose, self.meta = depth, labels, sem, gt_pose, meta
 
     def rgb(self):
         """RGB uint8 (H, W, 3); decoded / converted once, on first use (most pushed frames are never used)."""
         if self._rgb is None:
             import cv2
-            if self._bgr is None and self.jpeg is not None:
+            if self._bgr is None and self.jpeg is not None:       # JPEG (or PNG: replayed rig images)
                 self._bgr = cv2.imdecode(np.frombuffer(self.jpeg, np.uint8), cv2.IMREAD_COLOR)
                 if self._bgr is None:
-                    raise ValueError("undecodable JPEG frame")
+                    raise ValueError("undecodable image frame")
             self._rgb = cv2.cvtColor(self._bgr, cv2.COLOR_BGR2RGB)
         return self._rgb
 
@@ -159,29 +165,81 @@ def gst_pipeline(spec, width=1280, height=720, fps=30, codec="h264"):
             f"nvv4l2decoder mjpeg=1 ! nvvidconv ! video/x-raw,format=BGRx ! {sink}")
 
 
+class PlaybackClock:
+    """Shared clock of the sources that replay one recording. Each member calls start() when its file is open (or
+    when it begins its next pass); when all have, they get the same start time and pace their frames from it by
+    media time. A member that never arrives (a missing file) holds the others up for at most `wait` seconds."""
+
+    def __init__(self, n, speed=1.0, wait=10.0):
+        self.n, self.speed, self.wait = int(n), float(speed), float(wait)
+        self.cv = threading.Condition()
+        self.epoch, self.arrived, self.t0 = 0, 0, None
+
+    def start(self):
+        with self.cv:
+            ep = self.epoch
+            self.arrived += 1
+            if self.arrived >= self.n:
+                self._go()
+                return self.t0
+            end = time.monotonic() + self.wait
+            while self.epoch == ep:
+                rest = end - time.monotonic()
+                if rest <= 0:                              # someone is missing: go without it
+                    self._go()
+                    break
+                self.cv.wait(rest)
+            return self.t0
+
+    def _go(self):
+        self.t0 = time.monotonic() + 0.05
+        self.epoch += 1
+        self.arrived = 0
+        self.cv.notify_all()
+
+
+def playlist_of(spec):
+    """A source spec that names video files -> [(path, start offset s or None)], else None. A spec is a path, or a
+    list of paths / {"path": ..., "t": seconds from the start of the recording} (a drive split in clips)."""
+    items = spec if isinstance(spec, (list, tuple)) else [spec]
+    out = []
+    for it in items:
+        path, off = (it.get("path"), it.get("t")) if isinstance(it, dict) else (it, None)
+        s = str(path)
+        if s.isdigit() or "://" in s or s.startswith(("gst:", "csi:", "/dev/")) or not os.path.isfile(s):
+            return None
+        out.append((s, None if off is None else float(off)))
+    return out or None
+
+
 class OpenCVSource(Source):
     """A camera, stream or file through cv2.VideoCapture, read on its own thread (which also drains the driver's
     buffer, the usual cause of seconds of lag with USB and RTSP cameras). Reconnects when a stream drops.
-    Files play at their own frame rate (speed x), looping if loop=True: a recorded drive replayed as if live."""
+    Files (or a playlist of clips) play at their own frame rate (speed x), looping if loop=True: a recorded drive
+    replayed as if live; with a PlaybackClock, in step with the other cameras of the same recording. A replayed
+    frame's time is its media time on the shared clock, so frames of the same instant carry the same time."""
     kind = "opencv"
 
     def __init__(self, name, spec, width=None, height=None, fps=None, fourcc=None, gst=False, codec="h264",
-                 loop=True, speed=1.0):
+                 loop=True, speed=1.0, clock=None):
         super().__init__(name)
         self.spec, self.width, self.height, self.fps = spec, width, height, fps
         self.fourcc, self.gst, self.codec, self.loop, self.speed = fourcc, gst, codec, loop, speed
-        s = str(spec)
-        self.is_file = not s.isdigit() and "://" not in s and not s.startswith(("gst:", "csi:", "/dev/")) \
-            and os.path.isfile(s)
-        if s.startswith("csi:"):
+        self.clock = clock
+        self.playlist = playlist_of(spec)
+        self.is_file = self.playlist is not None
+        if self.clock is not None:
+            self.speed = self.clock.speed
+        if str(spec).startswith("csi:"):
             self.gst = True
+        self.media_t = 0.0
 
-    def _open(self):
+    def _open(self, spec=None):
         import cv2
-        s = str(self.spec)
+        s = str(self.spec if spec is None else spec)
         if s.startswith("gst:"):
             return cv2.VideoCapture(s[4:], cv2.CAP_GSTREAMER)
-        if self.gst:
+        if self.gst and not self.is_file:
             p = gst_pipeline(s, self.width or 1280, self.height or 720, int(self.fps or 30), self.codec)
             return cv2.VideoCapture(p, cv2.CAP_GSTREAMER)
         if s.isdigit() or s.startswith("/dev/video"):
@@ -202,6 +260,9 @@ class OpenCVSource(Source):
         return cap
 
     def _run(self):
+        if self.is_file:
+            self._run_files()
+            return
         backoff = 0.5
         while not self._stop.is_set():
             cap = self._open()
@@ -211,12 +272,6 @@ class OpenCVSource(Source):
                 backoff = min(backoff * 2, 5.0)
                 continue
             self.error, backoff = None, 0.5
-            if self.is_file:
-                self._play_file(cap)
-                cap.release()
-                if not self.loop:
-                    break
-                continue
             fails = 0
             while not self._stop.is_set():
                 ok, bgr = cap.read()
@@ -232,23 +287,44 @@ class OpenCVSource(Source):
                 self._put(t=t, bgr=bgr)
             cap.release()
 
-    def _play_file(self, cap):
+    def _run_files(self):
+        while not self._stop.is_set():
+            t0 = self.clock.start() if self.clock is not None else time.monotonic()
+            end = 0.0
+            for path, off in self.playlist:
+                if self._stop.is_set():
+                    return
+                cap = self._open(path)
+                if not cap.isOpened():
+                    self.error = f"cannot open {path}"
+                    continue
+                self.error = None
+                end = self._play_file(cap, end if off is None else off, t0)
+                cap.release()
+            if not self.loop:
+                break
+
+    def _play_file(self, cap, offset, t0):
+        """Plays one clip that starts `offset` s into the recording; returns the media time of its end."""
         import cv2
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        t0, n = time.monotonic(), 0
+        n, media = 0, offset
         while not self._stop.is_set():
             ok, bgr = cap.read()
             if not ok:
-                return
+                return media + 1.0 / fps
             pos = cap.get(cv2.CAP_PROP_POS_MSEC) / 1e3
-            due = t0 + (pos if pos > 0 else n / fps) / self.speed
+            media = offset + (pos if pos > 0 else n / fps)
             n += 1
+            due = t0 + media / self.speed
             wait = due - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             elif wait < -0.5:                      # far behind (slow decoder): skip ahead instead of lagging
                 continue
-            self._put(t=time.monotonic(), bgr=bgr)
+            self.media_t = media
+            self._put(t=due if self.clock is not None else time.monotonic(), bgr=bgr)
+        return media
 
 
 class IngestSource(Source):
@@ -264,6 +340,51 @@ class IngestSource(Source):
     def push(self, jpeg, t=None, meta=None):
         self.bytes_in += len(jpeg)
         return self._put(t=time.monotonic() if t is None else t, jpeg=bytes(jpeg), meta=meta)
+
+
+class ReplaySource(Source):
+    """The images of one camera of a recorded drive (rv/sources.py CamFrames: Argoverse 2, nuScenes, rig folders)
+    played at their timestamps (speed x) on the recording's PlaybackClock. Frames carry the true ego pose at their
+    exposure (gt_pose: the odometry's error is measured against it), and ground-truth depth / semantic classes when
+    the rig folder has them (CamFrame.extra {"depth": .npy metres or 16-bit .png millimetres, "sem": .png})."""
+    kind = "replay"
+
+    def __init__(self, name, frames, clock=None, speed=1.0, loop=False, start=0.0):
+        super().__init__(name)
+        self.frames, self.clock, self.loop, self.start_s = frames, clock, loop, float(start)
+        self.speed = clock.speed if clock is not None else float(speed)
+
+    @staticmethod
+    def _aux(path, kind):
+        import cv2
+        if path.endswith(".npy"):
+            return np.load(path).astype(np.float32 if kind == "depth" else np.uint8)
+        a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        if a is None:
+            raise ValueError(f"cannot read {path}")
+        return a.astype(np.float32) / 1000.0 if kind == "depth" else a.astype(np.uint8)
+
+    def _run(self):
+        while not self._stop.is_set():
+            t0 = self.clock.start() if self.clock is not None else time.monotonic()
+            for cf in self.frames:
+                if cf.t < self.start_s:
+                    continue
+                due = t0 + (cf.t - self.start_s) / self.speed
+                while not self._stop.is_set() and due - time.monotonic() > 0:
+                    time.sleep(min(0.05, due - time.monotonic()))
+                if self._stop.is_set():
+                    return
+                if time.monotonic() - due > 0.5:          # far behind: skip ahead instead of lagging
+                    continue
+                with open(cf.path, "rb") as f:
+                    data = f.read()
+                extra = getattr(cf, "extra", None) or {}
+                depth = self._aux(extra["depth"], "depth") if extra.get("depth") else None
+                sem = self._aux(extra["sem"], "sem") if extra.get("sem") else None
+                self._put(t=due, jpeg=data, depth=depth, sem=sem, gt_pose=cf.T_world_ego)
+            if not self.loop:
+                break
 
 
 # ------------------------------------------------------------------------------------------------- camera model
@@ -340,17 +461,20 @@ class Rectifier:
             maps = (mx, my)
         self._key, self._maps, self._pre = (w, h), maps, (pw, ph)
 
-    def __call__(self, rgb):
+    def __call__(self, rgb, nearest=False):
+        """nearest: for depth maps and class maps (no blending of values across a border)."""
         import cv2
         h, w = rgb.shape[:2]
         if self._key != (w, h):
             self._prepare(w, h)
         pw, ph = self._pre
-        img = rgb if (pw, ph) == (w, h) else cv2.resize(rgb, (pw, ph), interpolation=cv2.INTER_AREA)
+        down = cv2.INTER_NEAREST if nearest else cv2.INTER_AREA
+        img = rgb if (pw, ph) == (w, h) else cv2.resize(rgb, (pw, ph), interpolation=down)
         if self._maps is None:
             ow, oh = self.out_size
-            return img if (pw, ph) == (ow, oh) else cv2.resize(img, (ow, oh), interpolation=cv2.INTER_AREA)
-        return cv2.remap(img, self._maps[0], self._maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+            return img if (pw, ph) == (ow, oh) else cv2.resize(img, (ow, oh), interpolation=down)
+        return cv2.remap(img, self._maps[0], self._maps[1], cv2.INTER_NEAREST if nearest else cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_CONSTANT)
 
 
 def mount_to_T(x=0.0, y=0.0, z=1.4, yaw=0.0, pitch=0.0, roll=0.0):

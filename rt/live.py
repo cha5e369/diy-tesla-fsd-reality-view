@@ -6,17 +6,24 @@
   python rt/live.py --cam phone --https 1                    # a phone's camera: open https://HOST:8810/cam on it
   python rt/live.py --config configs/live/rig_3cam.json      # several calibrated cameras around the car
   python rt/live.py --cam synth                              # synthetic street (no camera, no models): try it here
+  python rt/live.py --config teslacam.json                   # video files of one drive, in step (tools/video_rig.py)
+  python rt/live.py --replay av2:/data/av2/<log>             # a recorded multi-camera drive (av2 | nuscenes | rig)
 
 then open http://HOST:8810/ (any phone, tablet or laptop on the same network; or Chromium on the Jetson itself).
 
 Pipeline (two threads, so the GPU and the CPU work at the same time; at most two frames in flight, and the
 cameras always hand over their NEWEST frame, so latency is bounded, never queued up):
   perception  newest frame of every camera -> undistort + resize (OpenCV) -> one batched depth pass (TensorRT /
-              ONNX / PyTorch) -> edge-cleaned metric depth -> scale fixed by the camera height -> YOLO masks
+              ONNX / PyTorch) -> edge-cleaned metric depth -> scale fixed by the camera height -> YOLO masks ->
+              semantic classes (SegFormer; some cameras per frame, in turn) -> sky out, lane markings found
   geometry    KLT + PnP odometry on the main camera -> poses of all cameras (motion-compensated to their own
-              capture times) -> GPU voxel map (carve free space, fuse, prune) -> moving things tracked as vehicles
-The web server streams the map in chunks (closest first, coarser when far, only the ones that changed), the car's
-pose, vehicles and moving points at every frame; the browser renders at its own frame rate (rt/live_client.html).
+              capture times) -> GPU voxel map with a class per voxel (carve free space, fuse, vote, prune) ->
+              moving things tracked as vehicles
+  scene       every half second: the street surface, building fronts, walls, fences, poles, traffic signs and
+              lights, trees and bushes from the map's classes, with stable identities (rv/live/scene.py)
+The web server streams the map in chunks (closest first, coarser when far, only the ones that changed), the street
+surface in tiles, the scene's things, the car's pose, vehicles and moving points at every frame; the browser renders
+at its own frame rate (rt/live_client.html), as real colours, as classes, or as a clean 3D scene.
 
 Presets (--preset, chosen by the hardware when 'auto'): orin-nano, orin-nx, orin-agx, desktop, cpu; see LIVE.md.
 """
@@ -42,26 +49,39 @@ import torch.nn.functional as F
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from rv.geom import inv_T  # noqa: E402
-from rv.live.camera import CameraModel, IngestSource, OpenCVSource, Rectifier, is_jetson, mount_to_T  # noqa: E402
+from rv.live.camera import (CameraModel, IngestSource, OpenCVSource, PlaybackClock, Rectifier, ReplaySource,  # noqa: E402
+                            is_jetson, mount_to_T)
 from rv.live.depth import clean_depth, make_backend, snap14  # noqa: E402
-from rv.live.odometry import Leveler, RGBDOdometry, RoadPlane, ScaleKeeper, T_cam_ego_from_plane, scale_motion  # noqa: E402
+from rv.live.odometry import (GroundAnchor, Leveler, RGBDOdometry, RoadPlane, ScaleKeeper,  # noqa: E402
+                              T_cam_ego_from_plane, scale_motion)
 from rv.live.tracker import LiveTracker  # noqa: E402
+from rv.live.scene import SceneBuilder, pack_tile_remove  # noqa: E402
+from rv.live.semantics import (SEM, SEM_NAMES, SemanticStage, code_lut, corrupt, make_sem_backend,  # noqa: E402
+                               palette_list)
 from rv.live.voxelmap import VoxelMap, chunk_coords, reduce_points  # noqa: E402
 
 THREE_VERSION = "0.180.0"
+SEM_B0 = "nvidia/segformer-b0-finetuned-cityscapes-512-1024"
+SEM_B0_HI = "nvidia/segformer-b0-finetuned-cityscapes-1024-1024"
 PRESETS = {
     # depth size (multiple of 14), point stride, voxel, max depth fused, map radius, YOLO weights, YOLO every N
-    # frames, carve every N frames, chunk LOD distances
+    # frames, carve every N frames, chunk LOD distances; semantic network, its input size, cameras per frame;
+    # scene grid cell and radius
     "orin-nano": dict(depth=(392, 224), stride=2, voxel=0.15, max_depth=30.0, radius=60.0, seg="yolo11n-seg",
-                      seg_every=2, carve_every=2, lod=(25.0, 45.0), max_kbps=6000),
+                      seg_every=2, carve_every=2, lod=(25.0, 45.0), max_kbps=6000,
+                      sem=SEM_B0, sem_size=(512, 256), sem_cams=1, scene_cell=0.4, scene_radius=45.0, scene_every=0.7),
     "orin-nx": dict(depth=(518, 294), stride=2, voxel=0.12, max_depth=35.0, radius=70.0, seg="yolo11n-seg",
-                    seg_every=1, carve_every=1, lod=(30.0, 55.0), max_kbps=10000),
+                    seg_every=1, carve_every=1, lod=(30.0, 55.0), max_kbps=10000,
+                    sem=SEM_B0, sem_size=(640, 320), sem_cams=2, scene_cell=0.3, scene_radius=55.0, scene_every=0.5),
     "orin-agx": dict(depth=(518, 294), stride=1, voxel=0.10, max_depth=40.0, radius=80.0, seg="yolo11s-seg",
-                     seg_every=1, carve_every=1, lod=(35.0, 60.0), max_kbps=16000),
+                     seg_every=1, carve_every=1, lod=(35.0, 60.0), max_kbps=16000,
+                     sem=SEM_B0_HI, sem_size=(768, 384), sem_cams=3, scene_cell=0.25, scene_radius=60.0, scene_every=0.5),
     "desktop": dict(depth=(728, 406), stride=1, voxel=0.08, max_depth=45.0, radius=90.0, seg="yolo11m-seg",
-                    seg_every=1, carve_every=1, lod=(40.0, 70.0), max_kbps=30000),
+                    seg_every=1, carve_every=1, lod=(40.0, 70.0), max_kbps=30000,
+                    sem=SEM_B0_HI, sem_size=(1024, 512), sem_cams=8, scene_cell=0.2, scene_radius=70.0, scene_every=0.4),
     "cpu": dict(depth=(266, 154), stride=2, voxel=0.20, max_depth=25.0, radius=50.0, seg=None, seg_every=3,
-                carve_every=2, lod=(25.0, 40.0), max_kbps=8000),
+                carve_every=2, lod=(25.0, 40.0), max_kbps=8000,
+                sem=None, sem_size=(512, 256), sem_cams=1, scene_cell=0.4, scene_radius=40.0, scene_every=1.0),
 }
 
 
@@ -90,23 +110,35 @@ def detect_preset():
 class LiveCamera:
     """One camera: its source, its model (intrinsics, distortion, mount) and the rectifier to the depth size."""
 
-    def __init__(self, spec, out_size, world=None):
+    def __init__(self, spec, out_size, world=None, clocks=None):
         self.spec = spec
         self.name = spec["name"]
         self.out_size = out_size
         self.mount = spec.get("mount")
         self.T_ego_cam = mount_to_T(**self.mount) if self.mount else None
+        if spec.get("T_ego_cam") is not None:                       # a dataset's extrinsics as a 4x4 matrix
+            self.T_ego_cam = np.asarray(spec["T_ego_cam"], np.float64)
+            self.mount = {"z": float(self.T_ego_cam[2, 3])}
         src = str(spec["source"])
         self.synthetic = src.startswith("synth")
         self.model, self.rect, self.K = None, None, None
         self.last_seq = 0
-        if self.synthetic:
+        clock = (clocks or {}).get(spec.get("sync")) if spec.get("sync") else None
+        if spec.get("replay") is not None:                          # a recorded drive's images (rv/sources.py)
+            self.synthetic = False
+            self.source = ReplaySource(self.name, spec["replay"], clock, speed=spec.get("speed", 1.0),
+                                       loop=bool(spec.get("loop")), start=spec.get("start", 0.0))
+            if spec.get("K") is not None:
+                self.model = CameraModel(spec["K"], spec["size"], name=self.name)
+        elif self.synthetic:
             from rv.live.synthetic import SyntheticSource
             if self.T_ego_cam is None:
                 self.T_ego_cam = mount_to_T(x=1.9, z=1.4, pitch=4)
             self.source = SyntheticSource(self.name, world, self.T_ego_cam, hfov=spec.get("hfov") or 90.0,
                                           size=out_size, fps=spec.get("fps") or 10.0,
                                           depth_bias=spec.get("depth_bias", 1.0), depth_noise=spec.get("depth_noise", 0.0))
+            if getattr(world, "rig", None) is not None:                # one clock for the world's cameras
+                world.rig.add(self.source)
             self.model = CameraModel(self.source.K, out_size, name=self.name)
             self.rect, self.K = None, self.source.K.copy()
         elif src in ("phone", "ingest"):
@@ -114,7 +146,8 @@ class LiveCamera:
         else:
             self.source = OpenCVSource(self.name, spec["source"], spec.get("width"), spec.get("height"),
                                        spec.get("fps"), spec.get("fourcc", "MJPG"), bool(spec.get("gst")),
-                                       spec.get("codec", "h264"), loop=True, speed=spec.get("speed", 1.0))
+                                       spec.get("codec", "h264"), loop=spec.get("loop", True),
+                                       speed=spec.get("speed", 1.0), clock=clock)
         if spec.get("calib"):
             self.model = CameraModel.load(spec["calib"])
 
@@ -133,10 +166,21 @@ class LiveCamera:
             self.K = self.rect.K.copy()
         return self.rect(rgb)
 
+    def prepare_aux(self, arr, rgb_shape):
+        """A frame's ground-truth depth or class map (replayed rig folders) -> the same geometry as prepare()."""
+        import cv2
+        if self.synthetic or arr is None:
+            return arr
+        h, w = rgb_shape[:2]
+        if arr.shape[:2] != (h, w):
+            arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_NEAREST)
+        return self.rect(arr, nearest=True)
+
 
 class Item:
     """What perception hands to geometry."""
-    __slots__ = ("cams", "frames", "rgb", "depth", "labels", "t", "scale", "plane", "timing", "t_grab")
+    __slots__ = ("cams", "frames", "rgb", "depth", "labels", "sem", "sem_conf", "sem_fresh", "t", "scale", "plane",
+                 "timing", "t_grab")
 
 
 class Stage:
@@ -166,14 +210,30 @@ class Pipeline:
                 log(f"segmentation: {a.seg} at {imgsz[1]}x{imgsz[0]}")
             except Exception as e:  # noqa: BLE001 - run without masks rather than not at all
                 log(f"segmentation disabled ({type(e).__name__}: {e})")
+        self.sem_stage = None
+        if a.sem not in ("none", "gt"):
+            try:
+                self.sem_stage = SemanticStage(make_sem_backend(a.sem, device), a.sem_size, a.sem_cams, device,
+                                               markings=not a.no_markings)
+                log(f"semantic classes: {self.sem_stage.net.label} at {a.sem_size[0]}x{a.sem_size[1]}, "
+                    f"{a.sem_cams} camera(s) per frame")
+            except Exception as e:  # noqa: BLE001 - run without classes rather than not at all
+                log(f"semantic classes disabled ({type(e).__name__}: {e})")
+                a.sem = "none"
+        self.code_lut = code_lut(device)
+        self.sem_dyn = {}                       # camera -> last class-derived moving-things mask (no YOLO)
+        self.sem_rng = np.random.default_rng(7)
         self.vmap = VoxelMap(a.voxel, device, radius=a.radius, carve_range=min(30.0, a.max_depth),
                              record=bool(a.record))
+        self.scene = SceneBuilder(self.vmap, cell=a.scene_cell, radius=min(a.scene_radius, a.radius)) \
+            if a.scene and a.sem != "none" else None
         self.tracker = LiveTracker(radius=a.radius) if a.tracker else None
         self.plane = None                       # RoadPlane of the main camera (made when its K is known)
         self.scale = ScaleKeeper(a.cam_height or (cams[0].T_ego_cam[2, 3] if cams[0].T_ego_cam is not None
                                                   and cams[0].mount and "z" in cams[0].mount else None))
         self.vo = None
         self.leveler = Leveler(a.level)
+        self.anchor = GroundAnchor(gain=a.anchor) if a.anchor > 0 else None
         self.T_cam_ego0 = inv_T(cams[0].T_ego_cam) if cams[0].T_ego_cam is not None else None
         self.init_fits = []
         self.q = queue.Queue(maxsize=1)
@@ -190,6 +250,8 @@ class Pipeline:
         self.road_rgb = np.array([105, 105, 108], np.float64)
         self.reset_flag = threading.Event()
         self._grid = {}
+        clk = {id(getattr(c.source, "clock", None)) for c in cams}
+        self.synced = len(cams) > 1 and len(clk) == 1 and getattr(cams[0].source, "clock", None) is not None
 
     # ---- perception
     def perceive(self):
@@ -204,6 +266,14 @@ class Pipeline:
             it = Item()
             it.cams, it.frames, imgs, it.timing, it.t_grab = [], [], [], {}, t_grab
             t0 = time.perf_counter()
+            if self.synced:                                  # one recording, one clock: the others' frame of this
+                end = time.monotonic() + 0.04                # instant is due now too, give it a moment to arrive
+                for cam in self.cams[1:]:
+                    while time.monotonic() < end:
+                        fr = cam.source.slot.latest()
+                        if fr is not None and fr.seq != cam.last_seq and abs(fr.t - f0.t) < 0.005:
+                            break
+                        time.sleep(0.002)
             for cam in self.cams:
                 fr = f0 if cam is main else cam.source.slot.latest()
                 if fr is None or (cam is not main and (fr.seq == cam.last_seq or abs(fr.t - f0.t) > a.sync_tol)):
@@ -214,6 +284,8 @@ class Pipeline:
                     log(f"camera {cam.name}: bad frame ({e})")
                     continue
                 cam.last_seq = fr.seq
+                if cam is main:
+                    cam.source.taken = fr.seq                            # (a synthetic rig renders the next one)
                 it.cams.append(cam)
                 it.frames.append(fr)
                 imgs.append(img)
@@ -224,8 +296,9 @@ class Pipeline:
             it.t = [fr.t for fr in it.frames]
             # depth, batched over the cameras
             t0 = time.perf_counter()
-            if self.depth is None:                                      # synthetic ground truth
-                d = torch.stack([torch.from_numpy(np.ascontiguousarray(fr.depth)) for fr in it.frames]).to(self.dev)
+            if self.depth is None:                                      # ground truth (synthetic, replayed rig)
+                d = torch.stack([torch.from_numpy(np.ascontiguousarray(cam.prepare_aux(fr.depth, fr.rgb().shape)))
+                                 for cam, fr in zip(it.cams, it.frames)]).to(self.dev)
             else:
                 x = torch.from_numpy(np.stack(imgs)).to(self.dev, non_blocking=True).permute(0, 3, 1, 2).float() / 255
                 d = self.depth(x)
@@ -251,12 +324,22 @@ class Pipeline:
                     lab = self.last_labels
                     grown = F.max_pool2d(lab.float()[:, None], 13, 1, 6)[:, 0]
                     labels = torch.where(lab > 0, lab.float(), grown).byte()
-            it.labels = labels
             it.timing["seg"] = (time.perf_counter() - t0) * 1e3
+            # semantic classes (some cameras per frame): moving classes join the masks, the sky leaves the depth
+            t0 = time.perf_counter()
+            labels, d = self._semantics(it, imgs, d, labels)
+            it.labels = labels
+            it.timing["sem"] = (time.perf_counter() - t0) * 1e3
             # road plane of the main camera on the raw depth -> depth scale
             t0 = time.perf_counter()
             d0 = d[0].float().cpu().numpy()
             dyn0 = labels[0].cpu().numpy() > 0 if labels is not None else None
+            if a.plane_road and it.sem is not None and it.sem_fresh[0]:  # fresh classes: fit the plane on the road only
+                s0 = it.sem[0].cpu().numpy()
+                not_road = (s0 != SEM["road"]) & (s0 != SEM["lane_marking"])
+                h0 = s0.shape[0]
+                if np.count_nonzero(~not_road[h0 // 2:]) > 800:
+                    dyn0 = not_road if dyn0 is None else (dyn0 | not_road)
             if self.plane is None:
                 self.plane = RoadPlane(main.K)
             fit = self.plane.fit(d0, dyn0)
@@ -271,6 +354,78 @@ class Pipeline:
                     break
                 except queue.Full:
                     continue
+
+    def _semantics(self, it, imgs, d, labels):
+        """Fills it.sem / sem_conf / sem_fresh; returns (the moving-things masks with the class-derived ones added,
+        the depth with fresh sky pixels zeroed: a depth network gives the sky some distance, no ghost points)."""
+        a = self.a
+        n = len(imgs)
+        it.sem, it.sem_conf, it.sem_fresh = None, None, [False] * n
+        if a.sem == "gt":
+            if all(fr.sem is not None for fr in it.frames):
+                aux = [cam.prepare_aux(fr.sem, fr.rgb().shape) for cam, fr in zip(it.cams, it.frames)]
+                if a.sem_noise > 0:
+                    aux = [corrupt(x, a.sem_noise, self.sem_rng) for x in aux]
+                it.sem = torch.from_numpy(np.stack(aux)).to(self.dev)
+                it.sem_conf = torch.ones(it.sem.shape, device=self.dev)
+                it.sem_fresh = [True] * n
+        elif self.sem_stage is not None:
+            idx = self.sem_stage.select(n)
+            cls, conf = self.sem_stage([imgs[i] for i in idx])
+            it.sem = torch.zeros((n,) + tuple(cls.shape[1:]), dtype=torch.uint8, device=self.dev)
+            it.sem_conf = torch.zeros(it.sem.shape, device=self.dev)
+            it.sem[idx], it.sem_conf[idx] = cls, conf
+            for i in idx:
+                it.sem_fresh[i] = True
+        if it.sem is None:
+            return labels, d
+        fresh = torch.tensor(it.sem_fresh, device=self.dev)[:, None, None]
+        d = torch.where(fresh & (it.sem == SEM["sky"]), torch.zeros_like(d), d)
+        moving = self.code_lut[it.sem.long()]
+        if labels is not None and a.seg != "gt":
+            labels = torch.where(fresh & (labels == 0), moving, labels)
+        for k in range(n):
+            if it.sem_fresh[k] and labels is None:
+                self.sem_dyn[it.cams[k].name] = moving[k]
+        if labels is None and self.sem_dyn:                          # no YOLO: the classes are the masks
+            out = []
+            for k in range(n):
+                m = self.sem_dyn.get(it.cams[k].name)
+                if m is None:
+                    m = torch.zeros(d.shape[1:], dtype=torch.uint8, device=self.dev)
+                elif not it.sem_fresh[k]:                                # stale: grow it to cover the motion
+                    grown = F.max_pool2d(m.float()[None, None], 13, 1, 6)[0, 0]
+                    m = torch.where(m > 0, m.float(), grown).byte()
+                out.append(m)
+            labels = torch.stack(out)
+        return labels, d
+
+    def _anchor(self, it, T_we):
+        """The main camera's road now, in the world -> GroundAnchor's height correction."""
+        main = self.cams[0]
+        d = it.depth[0]
+        h, w = d.shape
+        st = 4
+        ds = d[::st, ::st]
+        ok = (ds > 1.5) & (ds < 20.0)
+        road_cls = None
+        if it.sem is not None and it.sem_fresh[0]:
+            s0 = it.sem[0][::st, ::st]
+            ok &= (s0 == SEM["road"]) | (s0 == SEM["lane_marking"])
+            road_cls = [SEM["road"], SEM["lane_marking"]]
+        else:                                                         # no classes: the lower middle of the image
+            band = torch.zeros_like(ok)
+            band[ds.shape[0] // 2:, ds.shape[1] // 5: ds.shape[1] * 4 // 5] = True
+            ok &= band
+            if it.labels is not None:
+                ok &= it.labels[0][::st, ::st] == 0
+        if int(ok.sum()) < 50:
+            return 0.0
+        rays = self._rays(main.K, w, h, st)
+        pc = (rays * ds[..., None])[ok]
+        T = torch.tensor(T_we @ main.T_ego_cam, dtype=torch.float32, device=self.dev)
+        pw = pc @ T[:3, :3].T + T[:3, 3]
+        return self.anchor.measure(self.vmap, pw, T_we[:3, 3], road_cls)
 
     # ---- geometry
     def _rays(self, K, w, h, stride):
@@ -303,6 +458,10 @@ class Pipeline:
     def _reset(self):
         log("map reset")
         self.vmap.reset()
+        if self.scene:
+            self.scene.reset()
+        if self.anchor is not None:                                  # the old map's road is no reference now
+            self.anchor.ref, self.anchor.ext = None, False
         if self.tracker:
             self.tracker.reset()
         self.vo = None
@@ -343,6 +502,13 @@ class Pipeline:
         T_ego_cam = main.T_ego_cam
         T_we = self.leveler.apply(T_ego_cam @ T_c0_c @ self.T_cam_ego0, it.plane[0] if it.plane else None,
                                   T_ego_cam[:3, :3])
+        if self.anchor is not None and self.n > a.init_frames:      # vertical drift against the map's road
+            dz = self._anchor(it, T_we)
+            if dz:
+                M = np.eye(4)
+                M[2, 3] = dz
+                self.leveler.O = M @ self.leveler.O
+                T_we = M @ T_we
         tm["vo"] = (time.perf_counter() - t0) * 1e3
         prev = self.poses[-1] if self.poses else None
         self.poses.append((t_main, T_we))
@@ -352,7 +518,7 @@ class Pipeline:
             vel_rel = inv_T(prev[1]) @ T_we                         # ego motion over dt_prev (ego frame)
         # ---- fuse every camera's points
         t0 = time.perf_counter()
-        P, C, Wc, views, DP, DC, DL = [], [], [], [], [], [], []
+        P, C, Wc, views, DP, DC, DL, S, SC = [], [], [], [], [], [], [], [], []
         stride = a.stride
         for k, cam in enumerate(it.cams):
             if cam.T_ego_cam is None:
@@ -386,11 +552,19 @@ class Pipeline:
             P.append(pw)
             C.append(col[stat])
             Wc.append((a.conf_dist / dv[stat]).clamp(0.2, 1.0))
+            if it.sem is not None:
+                if it.sem_fresh[k]:
+                    S.append(it.sem[k][::stride, ::stride].reshape(-1)[stat])
+                    SC.append(it.sem_conf[k][::stride, ::stride].reshape(-1)[stat])
+                else:                                                     # no fresh classes: no vote
+                    S.append(torch.zeros(pw.shape[0], dtype=torch.uint8, device=self.dev))
+                    SC.append(torch.zeros(pw.shape[0], device=self.dev))
             if self.n % max(1, a.carve_every) == 0:
                 views.append((torch.linalg.inv(Tt), torch.tensor(cam.K, dtype=torch.float32, device=self.dev), d, Tt[:3, 3]))
         ego_xy = torch.tensor(T_we[:2, 3], dtype=torch.float32, device=self.dev)
         if P:
-            self.vmap.integrate(torch.cat(P), torch.cat(C), torch.cat(Wc), t_main, views, ego_xy)
+            self.vmap.integrate(torch.cat(P), torch.cat(C), torch.cat(Wc), t_main, views, ego_xy,
+                                sem=torch.cat(S) if S else None, sem_conf=torch.cat(SC) if SC else None)
         tm["fuse"] = (time.perf_counter() - t0) * 1e3
         # ---- moving things
         t0 = time.perf_counter()
@@ -457,6 +631,8 @@ class Pipeline:
             "latency_ms": round((now - it.t[0]) * 1e3, 1),
             "ms": {k: round(v, 1) for k, v in self.timing.ms.items()},
             "map": {"voxels": len(self.vmap), "chunks": len(self.vmap.versions), "fuse_ms": round(self.vmap.stats["ms"], 1)},
+            "sem_cams": [c.name for c, f in zip(it.cams, it.sem_fresh) if f] if it.sem is not None else [],
+            "sync_ms": round(max(abs(t - it.t[0]) for t in it.t) * 1e3, 1),           # spread of the cameras' times
             "cams": [c.source.stats() for c in self.cams],
             "gt_err_m": None if gt_err is None else round(gt_err, 3),
             # synthetic: true pose x inverse(estimate) NOW: maps the drifted map frame near the car to the truth
@@ -472,6 +648,30 @@ class Pipeline:
         if self.hub is not None:
             self.hub.publish(st, dyn, preview)
 
+    def scene_loop(self):
+        """Rebuilds the structured scene every scene_every seconds from the map around the car."""
+        nxt = time.monotonic()
+        while not self.stop.is_set():
+            nxt += self.a.scene_every
+            time.sleep(max(0.0, nxt - time.monotonic()))
+            nxt = max(nxt, time.monotonic())
+            st = getattr(self, "last_state", None)
+            if not st or st.get("T") is None:
+                continue
+            T = st["T"]
+            try:
+                sc = self.scene.build((T[3], T[7]), float(T[11]), st["t"])
+            except Exception as e:  # noqa: BLE001 - the map keeps streaming without the scene
+                import traceback
+                traceback.print_exc()
+                self.state["error"] = f"scene: {type(e).__name__}: {e}"
+                continue
+            self.timing.add("scene", sc["ms"])
+            if self.anchor is not None and self.scene.road_ref is not None:   # the anchor's road reference
+                self.anchor.set_reference(*self.scene.road_ref)
+            if self.hub is not None:
+                self.hub.publish_scene(sc)
+
     def start(self):
         for c in self.cams:
             c.source.start()
@@ -479,6 +679,9 @@ class Pipeline:
         self.t_geo = threading.Thread(target=self.geometry, name="geometry", daemon=True)
         self.t_perc.start()
         self.t_geo.start()
+        if self.scene is not None:
+            self.t_scene = threading.Thread(target=self.scene_loop, name="scene", daemon=True)
+            self.t_scene.start()
 
     def shutdown(self):
         self.stop.set()
@@ -518,10 +721,13 @@ class Recorder:
         t0 = self.frames[0]["t"]
         for f in self.frames:
             f["t"] = round(f["t"] - t0, 4)
-        xyz, rgb, w = self.pipe.vmap.snapshot()
+        xyz, rgb, w, sem = self.pipe.vmap.snapshot()
         v = self.pipe.vmap.voxel
-        np.savez(os.path.join(self.dir, "static.npz"), xyz=xyz, rgb=rgb, w=w, sigma=np.float32(v * 0.7),
+        np.savez(os.path.join(self.dir, "static.npz"), xyz=xyz, rgb=rgb, w=w, sem=sem, sigma=np.float32(v * 0.7),
                  voxel=np.float32(v))
+        sc = self.pipe.scene.scene if self.pipe.scene is not None else None
+        if sc is not None:
+            json.dump({"classes": list(SEM_NAMES), **sc}, open(os.path.join(self.dir, "scene.json"), "w"))
         span = max(self.frames[-1]["t"], 1e-3)
         json.dump({"title": "Reality View LIVE recording", "fps": len(self.frames) / span, "voxel": v,
                    "sigma": v * 0.7, "obj_voxel": 0.1, "obj_sigma": 0.07,
@@ -531,13 +737,16 @@ class Recorder:
 
 
 # ------------------------------------------------------------------------------------------------- streaming
-MSG_CHUNK, MSG_REMOVE, MSG_DYN, MSG_PREVIEW = 1, 2, 3, 4
+MSG_CHUNK, MSG_REMOVE, MSG_DYN, MSG_PREVIEW = 1, 2, 3, 4          # 5, 6: ground tiles (rv/live/scene.py)
+FLAG_CLASSES = 1
 
 
-def pack_chunk(cid, lod, voxel, q, c):
+def pack_chunk(cid, lod, voxel, q, c, sm=None):
+    """Chunk: header, n x 3 u16 mm, n x 3 u8 RGB and, with flag 1, n u8 semantic classes."""
     cx, cy, cz = chunk_coords(cid)
-    head = struct.pack("<BBHiiiIf", MSG_CHUNK, lod, 0, cx, cy, cz, len(q), voxel * (1 << lod))
-    return head + q.astype("<u2").tobytes() + c.tobytes()
+    flags = FLAG_CLASSES if sm is not None else 0
+    head = struct.pack("<BBHiiiIf", MSG_CHUNK, lod, flags, cx, cy, cz, len(q), voxel * (1 << lod))
+    return head + q.astype("<u2").tobytes() + c.tobytes() + (sm.astype(np.uint8).tobytes() if sm is not None else b"")
 
 
 def pack_remove(cid):
@@ -557,8 +766,9 @@ class ViewClient:
     def __init__(self, ws, peer):
         self.ws, self.peer = ws, peer
         self.sent = {}                      # chunk id -> (version, lod) the client holds
+        self.tiles = {}                     # ground tile -> version the client holds
         self.preview = False
-        self.state = self.dyn = self.prev_jpg = None
+        self.state = self.dyn = self.prev_jpg = self.scene = None
         self.event = asyncio.Event()
         self.bytes = 0
         self.rate = collections.deque(maxlen=50)
@@ -587,6 +797,18 @@ class Hub:
             except RuntimeError:                      # the server is shutting down
                 pass
 
+    def publish_scene(self, sc):
+        if self.loop is not None and not self.loop.is_closed():
+            try:
+                self.loop.call_soon_threadsafe(self._on_scene, json.dumps(sc))
+            except RuntimeError:
+                pass
+
+    def _on_scene(self, msg):
+        for c in self.clients:
+            c.scene = msg
+            c.event.set()
+
     def _on_state(self, st, dyn, preview):
         dmsg = pack_dyn(dyn[0], dyn[1]) if dyn is not None else pack_dyn(None, None)
         for c in self.clients:
@@ -602,8 +824,8 @@ class Hub:
             if key in self.cache:
                 self.cache.move_to_end(key)
                 return self.cache[key]
-        q, c = self.vmap.chunk_points(cid, lod)
-        b = pack_chunk(cid, lod, self.vmap.voxel, q, c) if len(q) else None
+        q, c, sm = self.vmap.chunk_points(cid, lod)
+        b = pack_chunk(cid, lod, self.vmap.voxel, q, c, sm if self.a.sem != "none" else None) if len(q) else None
         with self.cache_lock:
             self.cache[key] = b
             while len(self.cache) > self.a.chunk_cache:
@@ -617,7 +839,9 @@ class Hub:
         allowance = budget_per_s * 0.5
         hello = {"type": "hello", "voxel": self.vmap.voxel, "chunk": self.vmap.chunk_size, "radius": self.a.radius,
                  "cams": [cm.name for cm in self.pipe.cams], "car": {"length": 4.65, "width": 1.9, "rear_overhang": 1.0},
-                 "three": THREE_VERSION, "preset": self.a.preset}
+                 "three": THREE_VERSION, "preset": self.a.preset, "classes": list(SEM_NAMES),
+                 "palette": palette_list(), "sem": self.a.sem != "none", "scene": self.pipe.scene is not None,
+                 "scene_cell": self.a.scene_cell}
         await ws.send_str(json.dumps(hello))
         while not ws.closed:
             try:
@@ -639,12 +863,18 @@ class Hub:
                 jp, c.prev_jpg = c.prev_jpg, None
                 await ws.send_bytes(struct.pack("<BBH", MSG_PREVIEW, 0, 0) + jp)
                 allowance -= len(jp)
+            if c.scene is not None:
+                sm, c.scene = c.scene, None
+                await ws.send_str(sm)
+                allowance -= len(sm)
             last = self.pipe.last_state if hasattr(self.pipe, "last_state") else None
             if last is None or last.get("T") is None or allowance <= 0:
                 continue
             ex, ey = last["T"][3], last["T"][7]
             fx, fy = last["T"][0], last["T"][4]                      # the car's forward axis
             ax, ay = ex + fx * self.a.lookahead, ey + fy * self.a.lookahead   # what matters most: the road ahead
+            if self.pipe.scene is not None:                          # street tiles first: few, small, only changed
+                allowance = await self._send_tiles(ws, c, ax, ay, allowance, budget_per_s * 0.25)
             with self.vmap.lock:
                 vers = dict(self.vmap.versions)
             size = self.vmap.chunk_size
@@ -690,6 +920,31 @@ class Hub:
             for cid in [k for k in c.sent if k not in vers]:          # chunks the map dropped entirely
                 await ws.send_bytes(pack_remove(cid))
                 c.sent.pop(cid, None)
+
+    async def _send_tiles(self, ws, c, ax, ay, allowance, cap):
+        """Street tiles the client lacks or holds in an older version, nearest to the road ahead first, at most
+        `cap` bytes per call (the map's chunks get the rest of the budget)."""
+        sb = self.pipe.scene
+        with sb.lock:
+            tiles = {k: (v["ver"], v["payload"]) for k, v in sb.tiles.items()}
+            removed = list(sb.removed)
+        tm = sb.cell * 32
+        todo = sorted(((math.hypot((k[0] + 0.5) * tm - ax, (k[1] + 0.5) * tm - ay), k) for k, (ver, _) in tiles.items()
+                       if c.tiles.get(k) != ver), key=lambda x: x[0])
+        spent = 0
+        for _, k in todo:
+            if allowance <= 0 or spent > cap or ws.closed:
+                break
+            ver, payload = tiles[k]
+            await ws.send_bytes(payload)
+            c.tiles[k] = ver
+            allowance -= len(payload)
+            spent += len(payload)
+        for k in removed:
+            if k in c.tiles and k not in tiles:
+                await ws.send_bytes(pack_tile_remove(*k))
+                c.tiles.pop(k, None)
+        return allowance
 
 
 def self_signed_cert(folder):
@@ -769,6 +1024,7 @@ def run_server(a, pipe):
                         pipe.reset_flag.set()
                     elif m.get("type") == "resend":
                         c.sent.clear()
+                        c.tiles.clear()
                     hub.update_flags()
         finally:
             task.cancel()
@@ -830,7 +1086,39 @@ def run_server(a, pipe):
 
 
 # ------------------------------------------------------------------------------------------------- config
+def replay_specs(a):
+    """--replay KIND:PATH[:SCENE] -> camera specs playing a recorded drive (rv/sources.py loaders), all on one
+    PlaybackClock, each with its calibration (K at the file size) and extrinsics (T_ego_cam)."""
+    from rv import sources
+    kind, _, rest = a.replay.partition(":")
+    if kind == "av2":
+        sc = sources.load_av2(rest, every=a.replay_every)
+    elif kind == "nuscenes":
+        root, _, name = rest.rpartition(":")
+        sc = sources.load_nuscenes(root, name)
+    elif kind == "rig":
+        sc = sources.load_rig(rest, every=a.replay_every)
+    else:
+        raise SystemExit(f"--replay: unknown kind {kind!r} (av2:LOG_DIR | nuscenes:ROOT:SCENE | rig:DIR)")
+    cams = sc.cams if not a.replay_cams else [c for c in a.replay_cams.split(",")]
+    specs = []
+    for c in cams:
+        fr = sc.frames[c]
+        img = cv2.imread(fr[0].path, cv2.IMREAD_UNCHANGED)          # K is at the file's size, per camera (Argoverse
+        if img is None:                                              # 2's front camera is portrait, the rest not)
+            raise SystemExit(f"--replay: cannot read {fr[0].path}")
+        size = [int(img.shape[1]), int(img.shape[0])]
+        specs.append({"name": c, "source": f"replay:{c}", "replay": fr, "K": fr[0].K.tolist(), "size": size,
+                      "T_ego_cam": fr[0].T_ego_cam.tolist(), "sync": "replay", "speed": a.replay_speed,
+                      "loop": a.replay_loop, "start": a.replay_start})
+    log(f"replay {sc.name}: {len(cams)} cameras, {len(sc.frames[cams[0]])} frames of {cams[0]}, "
+        f"{sc.frames[cams[0]][-1].t:.1f} s")
+    return specs
+
+
 def camera_specs(a):
+    if a.replay:
+        return replay_specs(a)
     if a.config:
         cfg = json.load(open(a.config))
         specs = cfg["cameras"]
@@ -879,6 +1167,26 @@ def main():
     ap.add_argument("--depth-size", default=None, help="WxH for the depth network (multiple of 14); preset default")
     ap.add_argument("--seg", default="auto", help="auto | none | gt | YOLO weights (.pt or .engine)")
     ap.add_argument("--seg-every", type=int, default=None)
+    ap.add_argument("--sem", default="auto", help="semantic classes: auto | none | gt | hf[:MODEL] | hf-random | "
+                    "onnx:PATH | trt:PATH (rv/live/semantics.py)")
+    ap.add_argument("--sem-size", default=None, help="WxH the semantic network sees (multiple of 32); preset default")
+    ap.add_argument("--sem-cams", type=int, default=None, help="cameras segmented per frame (in turn); preset default")
+    ap.add_argument("--no-markings", action="store_true", help="do not look for lane markings on the road")
+    ap.add_argument("--sem-noise", type=float, default=0.0, help="synthetic / gt classes: share of wrong patches "
+                    "(tests the map's vote, rv/live/semantics.corrupt)")
+    ap.add_argument("--plane-road", type=int, default=1, help="fit the road plane (depth scale, levelling) on road "
+                    "pixels only when the main camera has fresh classes")
+    ap.add_argument("--scene", type=int, default=1, help="build the structured scene (needs classes)")
+    ap.add_argument("--scene-every", type=float, default=None, help="seconds between scene rebuilds; preset default")
+    ap.add_argument("--scene-cell", type=float, default=None, help="metres per cell of the scene's ground grid")
+    ap.add_argument("--scene-radius", type=float, default=None, help="metres around the car the scene covers")
+    ap.add_argument("--replay", default="", help="play a recorded multi-camera drive as live cameras: "
+                    "av2:LOG_DIR | nuscenes:ROOT:SCENE | rig:DIR (rv/sources.py)")
+    ap.add_argument("--replay-cams", default="", help="comma-separated subset of the recording's cameras (first = main)")
+    ap.add_argument("--replay-speed", type=float, default=1.0)
+    ap.add_argument("--replay-every", type=int, default=1, help="use every Nth image (Argoverse 2: 20 Hz -> 2 = 10 Hz)")
+    ap.add_argument("--replay-start", type=float, default=0.0, help="seconds into the recording")
+    ap.add_argument("--replay-loop", action="store_true")
     ap.add_argument("--tracker", type=int, default=1, help="draw tracked vehicles as models")
     ap.add_argument("--voxel", type=float, default=None)
     ap.add_argument("--stride", type=int, default=None, help="use every Nth depth pixel for the map")
@@ -892,6 +1200,8 @@ def main():
     ap.add_argument("--no-scale", action="store_true", help="trust the network's depth scale")
     ap.add_argument("--level", type=float, default=0.08, help="pitch / roll correction from the road plane per "
                     "frame (0 = off)")
+    ap.add_argument("--anchor", type=float, default=0.5, help="share of the height difference between the road seen "
+                    "now and the map's road taken out per frame (vertical drift; 0 = off)")
     ap.add_argument("--max-kbps", type=float, default=None, help="map streaming budget per viewer")
     ap.add_argument("--chunk-cache", type=int, default=600)
     ap.add_argument("--lookahead", type=float, default=15.0, help="m ahead of the car where map streaming starts")
@@ -913,25 +1223,42 @@ def main():
     P = PRESETS[a.preset]
     for k, v in (("voxel", P["voxel"]), ("stride", P["stride"]), ("max_depth", P["max_depth"]),
                  ("radius", P["radius"]), ("seg_every", P["seg_every"]), ("carve_every", P["carve_every"]),
-                 ("max_kbps", P["max_kbps"])):
+                 ("max_kbps", P["max_kbps"]), ("sem_cams", P["sem_cams"]), ("scene_cell", P["scene_cell"]),
+                 ("scene_radius", P["scene_radius"]), ("scene_every", P["scene_every"])):
         if getattr(a, k) is None:
             setattr(a, k, v)
     a.lod = P["lod"]
+    a.sem_size = tuple(int(v) for v in a.sem_size.lower().split("x")) if a.sem_size else P["sem_size"]
+    a.sem_size = (int(-(-a.sem_size[0] // 32) * 32), int(-(-a.sem_size[1] // 32) * 32))
     specs = camera_specs(a)
     synth = all(str(s["source"]).startswith("synth") for s in specs)
+    gt_aux = bool(a.replay) and all(s["replay"][0].extra and s["replay"][0].extra.get("depth") for s in specs)
+    gt_sem = bool(a.replay) and all(s["replay"][0].extra and s["replay"][0].extra.get("sem") for s in specs)
     if a.depth_size:
         a.depth_size = snap14(*(int(v) for v in a.depth_size.lower().split("x")))
     else:
         a.depth_size = (384, 216) if synth and a.depth in ("auto", "gt") else P["depth"]
     device = torch.device(a.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     if a.depth == "auto":
-        if synth:
+        if synth or gt_aux:
             a.depth = "gt"
         else:
             w, h = a.depth_size
             cands = [os.path.join(ROOT, "weights", "live", f"da2s_metric_{w}x{h}_fp16.plan"),
                      os.path.join(ROOT, "weights", "live", f"da2s_metric_{w}x{h}.onnx")]
             a.depth = next((("trt:" if c.endswith(".plan") else "onnx:") + c for c in cands if os.path.exists(c)), "hf")
+    if a.sem == "auto":
+        w, h = a.sem_size
+        eng = os.path.join(ROOT, "weights", "live", f"segformer_{w}x{h}_fp16.plan")
+        onx = os.path.join(ROOT, "weights", "live", f"segformer_{w}x{h}.onnx")
+        if synth or gt_sem:
+            a.sem = "gt"
+        elif os.path.exists(eng):
+            a.sem = "trt:" + eng
+        elif os.path.exists(onx):
+            a.sem = "onnx:" + onx
+        else:
+            a.sem = "hf:" + P["sem"] if P["sem"] else "none"
     if a.seg == "auto":
         if synth:
             a.seg = "gt"
@@ -942,12 +1269,18 @@ def main():
             a.seg = eng if os.path.exists(eng) else P["seg"] + ".pt"
     world = None
     if synth:
-        from rv.live.synthetic import SyntheticWorld
+        from rv.live.synthetic import SyntheticRig, SyntheticWorld
         world = SyntheticWorld(speed=a.synth_speed)
-    cams = [LiveCamera(s, a.depth_size, world) for s in specs]
+        if len(specs) > 1:
+            world.rig = SyntheticRig(world, specs[0].get("fps") or 10.0)
+    groups = collections.Counter(s.get("sync") for s in specs if s.get("sync"))
+    speed = a.replay_speed if a.replay else next((s.get("speed", 1.0) for s in specs if s.get("sync")), 1.0)
+    clocks = {g: PlaybackClock(n, speed) for g, n in groups.items()}   # one recording, one clock
+    cams = [LiveCamera(s, a.depth_size, world, clocks) for s in specs]
     log(f"preset {a.preset} on {device}: depth {a.depth} at {a.depth_size[0]}x{a.depth_size[1]}, segmentation "
-        f"{a.seg}, voxel {a.voxel} m, radius {a.radius} m; cameras: " +
-        ", ".join(f"{c.name}={c.spec['source']}" for c in cams))
+        f"{a.seg}, classes {a.sem}, voxel {a.voxel} m, radius {a.radius} m; cameras: " +
+        ", ".join(f"{c.name}={c.spec['source'] if not c.spec.get('replay') else 'replay'}" for c in cams) +
+        (f"; in step: {dict(groups)}" if groups else ""))
     torch.set_grad_enabled(False)
     if device.type == "cpu":
         torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))

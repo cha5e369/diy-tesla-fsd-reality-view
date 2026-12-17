@@ -34,14 +34,17 @@ bash scripts/fetch_vendor.sh
 if [ -z "${SKIP_MODELS:-}" ]; then
   echo "== TensorRT engines, built on THIS Jetson (an engine only runs on the GPU / TensorRT it was built with)"
   PRESET=$(python3 -c "import sys; sys.path.insert(0,'rt'); import live; print(live.detect_preset())")
+  B0=nvidia/segformer-b0-finetuned-cityscapes-512-1024
+  B0HI=nvidia/segformer-b0-finetuned-cityscapes-1024-1024
   case "$PRESET" in
-    orin-nano) SIZE=392x224; YOLO=yolo11n-seg.pt ;;
-    orin-agx)  SIZE=518x294; YOLO=yolo11s-seg.pt ;;
-    *)         SIZE=518x294; YOLO=yolo11n-seg.pt ;;
+    orin-nano) SIZE=392x224; YOLO=yolo11n-seg.pt; SEM=$B0; SEMSIZE=512x256; SEMB=1 ;;
+    orin-agx)  SIZE=518x294; YOLO=yolo11s-seg.pt; SEM=$B0HI; SEMSIZE=768x384; SEMB=3 ;;
+    *)         SIZE=518x294; YOLO=yolo11n-seg.pt; SEM=$B0; SEMSIZE=640x320; SEMB=2 ;;
   esac
-  echo "   preset $PRESET: depth $SIZE, $YOLO (several minutes each)"
+  echo "   preset $PRESET: depth $SIZE, $YOLO, semantic classes $SEMSIZE (several minutes each)"
   python3 tools/export_live_models.py depth --size "$SIZE" --max-batch 4 --out weights/live
   python3 tools/export_live_models.py yolo --model "$YOLO" --size "$SIZE" --out weights/live
+  python3 tools/export_live_models.py sem --model "$SEM" --size "$SEMSIZE" --max-batch "$SEMB" --out weights/live
 fi
 
 echo

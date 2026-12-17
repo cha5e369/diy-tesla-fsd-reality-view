@@ -377,3 +377,73 @@ class Leveler:
         M[:3, 3] = p - R @ p                                  # rotate about the car's position
         self.O = M @ self.O
         return M @ T
+
+
+class GroundAnchor:
+    """Keeps the car on the map's own road. Odometry drifts vertically (a small pitch error in each step's motion,
+    integrated over the distance): the car rises or sinks against the road the map already holds, and new road is
+    fused above or below the old. Each frame the road the main camera sees now (its road pixels, or the lower middle
+    of the image without classes) is binned in cells and compared with the map's road height in the same cells; a
+    fraction `gain` of the median difference (at most max_step m) moves the pose. Like the Leveler, the correction
+    is kept as an offset for the following odometry poses. The map is levelled to the local road (Leveler), so on a
+    slope this follows the map too.
+    The map's road height comes from the scene's street grid when there is a scene (set_reference(), rebuilt a few
+    times a second anyway), else from the voxel map itself, refreshed every `refresh` frames: no per-frame query of
+    the whole map."""
+
+    def __init__(self, cell=0.5, gain=0.5, max_step=0.06, radius=20.0, min_cells=15, refresh=5):
+        self.cell, self.gain, self.max_step, self.radius, self.min_cells = cell, gain, max_step, radius, min_cells
+        self.refresh, self.k = refresh, 0
+        self.ref = None                       # (x0, y0, cell, z grid (H, W) with nan where unknown)
+        self.ext = False
+        self.last = 0.0
+
+    def set_reference(self, x0, y0, cell, z):
+        """The map's road height on a grid (row = y, col = x), e.g. the scene's street cells."""
+        self.ref, self.ext = (float(x0), float(y0), float(cell), np.asarray(z, np.float32)), True
+
+    def _own_reference(self, vmap, ego_xyz, road_classes):
+        import torch
+        r = vmap.region(ego_xyz[:2], self.radius)
+        if r["xyz"].shape[0] == 0:
+            return
+        if road_classes is not None:
+            m = torch.isin(r["sem"], torch.tensor(road_classes, dtype=r["sem"].dtype, device=r["sem"].device))
+        else:
+            m = (r["xyz"][:, 2] - float(ego_xyz[2])).abs() < 0.4
+        p = r["xyz"][m].cpu().numpy()
+        if len(p) < 50:
+            return
+        c = self.cell
+        x0, y0 = float(ego_xyz[0]) - self.radius, float(ego_xyz[1]) - self.radius
+        n = int(2 * self.radius / c) + 1
+        ix, iy = ((p[:, 0] - x0) / c).astype(int), ((p[:, 1] - y0) / c).astype(int)
+        ok = (ix >= 0) & (ix < n) & (iy >= 0) & (iy < n)
+        zs, cnt = np.zeros((n, n)), np.zeros((n, n))
+        np.add.at(zs, (iy[ok], ix[ok]), p[ok, 2])
+        np.add.at(cnt, (iy[ok], ix[ok]), 1)
+        self.ref = (x0, y0, c, np.where(cnt > 0, zs / np.maximum(cnt, 1), np.nan).astype(np.float32))
+
+    def measure(self, vmap, road_pts, ego_xyz, road_classes=None):
+        """road_pts: (N, 3) world points of the road seen now (torch). -> height correction (m)."""
+        self.k += 1
+        if not self.ext and (self.ref is None or self.k % self.refresh == 0):
+            self._own_reference(vmap, ego_xyz, road_classes)
+        if self.ref is None or road_pts.shape[0] < 50:
+            return 0.0
+        x0, y0, c, zr = self.ref
+        p = road_pts.cpu().numpy()
+        ix, iy = np.floor((p[:, 0] - x0) / c).astype(int), np.floor((p[:, 1] - y0) / c).astype(int)
+        H, W = zr.shape
+        ok = (ix >= 0) & (ix < W) & (iy >= 0) & (iy < H)
+        ix, iy, z = ix[ok], iy[ok], p[ok, 2]
+        key = iy * W + ix
+        uq, inv = np.unique(key, return_inverse=True)
+        zf = np.bincount(inv, weights=z) / np.bincount(inv)
+        zm = zr.ravel()[uq]
+        good = np.isfinite(zm)
+        if good.sum() < self.min_cells:
+            return 0.0
+        dz = float(np.clip(np.median(zm[good] - zf[good]), -self.max_step / self.gain, self.max_step / self.gain))
+        self.last = dz * self.gain
+        return self.last

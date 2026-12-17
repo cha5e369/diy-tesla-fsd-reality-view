@@ -46,7 +46,7 @@ async def run(port, seconds, scheme):
                 t0 = time.time()
                 k = 0
                 while time.time() - t0 < seconds:
-                    rgb, _, _, _ = src.render_at(k / 10)
+                    rgb = src.render_at(k / 10)[0]
                     ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 70])
                     await cam.send_bytes(struct.pack("<d", time.time() * 1e3) + jpg.tobytes())
                     k += 1

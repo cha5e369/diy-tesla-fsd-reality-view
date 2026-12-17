@@ -39,8 +39,13 @@ and an optional 1-step diffusion fixer that cleans up the rendered view on a GPU
 
 `rt/live.py` builds the 3D street **while driving**, from a USB / CSI / IP dashcam, a phone or a calibrated rig, on
 a Jetson Orin (TensorRT depth and segmentation, GPU voxel map), and streams it to any browser on the same network.
-Try it without a camera: `python rt/live.py --cam synth`, then open http://localhost:8810/. Details, setup,
-presets, protocol and test results: [LIVE.md](LIVE.md).
+Every camera's pixels are also classified (road, lane markings, sidewalks, buildings, walls, fences, poles, traffic
+signs and lights, vegetation, vehicles, people); the classes go into the map, and the map becomes a structured scene
+that is rebuilt continuously: the street surface, building fronts with their height, poles, signs, traffic lights,
+trees, with stable identities. It also takes the video files of one drive (TeslaCam clips, any set of files) played
+in step, or a recorded multi-camera drive (Argoverse 2, nuScenes) with its true calibration and poses.
+Try it without a camera: `python rt/live.py --cam synth --cam synth:left --cam synth:right`, then open
+http://localhost:8810/?mode=scene. Details, setup, presets, protocol and test results: [LIVE.md](LIVE.md).
 
 ## Limitations
 
